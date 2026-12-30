@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { TEXT, trCat, trDept, trLevel, trStatus, trWard } from '../i18n';
+import { trGrievanceTitle } from '../i18n/translations';
 import { AdminHotspotMap } from './NandedMaps';
 
 const V4_INVALID_PAYLOAD = {
@@ -187,7 +188,7 @@ export default function AdminPolicyConsole({
                 className="border border-amber-300 bg-amber-50/50 rounded p-2.5 text-xs flex flex-wrap justify-between gap-2"
               >
                 <div>
-                  <span className="font-mono font-bold text-[#0B2C5F]">{g.id}</span> — {g.title}
+                  <span className="font-mono font-bold text-[#0B2C5F]">{g.id}</span> — {trGrievanceTitle(g, lang)}
                   <div className="text-[#4A5568] mt-0.5">
                     {t.assigned}: <strong>{g.assigned_officer}</strong> ({trLevel(g.escalation_level, lang)})
                   </div>
@@ -217,6 +218,7 @@ export default function AdminPolicyConsole({
         <div className="mb-3">
           <AdminHotspotMap
             hotspots={hotspots}
+            grievances={grievances}
             lang={lang}
             openMapsLabel={TEXT[lang].citizen.openMaps}
           />
@@ -234,7 +236,7 @@ export default function AdminPolicyConsole({
                   <div className="font-bold text-[#0B2C5F]">
                     {t.primary}: {b.primary_case_id} ({trWard(b.ward, lang)})
                   </div>
-                  <div>{b.title}</div>
+                  <div>{trGrievanceTitle({ id: b.primary_case_id, title: b.title }, lang)}</div>
                   <div className="text-[#4A5568]">
                     {t.linkedDuplicates}: <span className="font-mono">{b.duplicate_case_ids.join(', ')}</span>
                   </div>
@@ -266,7 +268,7 @@ export default function AdminPolicyConsole({
                         className="text-[11px] bg-slate-50 px-2 py-1 rounded border border-gov-border"
                       >
                         <span className="font-mono font-bold">{c.id}</span> ({c.created_at}) —{' '}
-                        {trCat(c.category, lang)} [{trStatus(c.status, lang)}]: {c.title}
+                        {trCat(c.category, lang)} [{trStatus(c.status, lang)}]: {trGrievanceTitle(c, lang)}
                       </div>
                     ))}
                   </div>
