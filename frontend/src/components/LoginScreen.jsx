@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Briefcase,
   CheckCircle2,
+  KeyRound,
+  LogIn,
   RefreshCw,
   Shield,
   ShieldCheck,
@@ -9,32 +11,14 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { TEXT } from '../i18n';
+import SecurityCaptcha, { generateCaptchaCode } from './SecurityCaptcha';
+import RegistrationForm, {
+  loadRegisteredUsers,
+  maskPhoneLocal,
+} from './RegistrationForm';
 
 const INDIAN_MOBILE_RE = /^[6-9]\d{9}$/;
-const EMAIL_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
-const DUMMY_PHONES = new Set([
-  '0000000000',
-  '1111111111',
-  '2222222222',
-  '3333333333',
-  '4444444444',
-  '5555555555',
-  '6666666666',
-  '7777777777',
-  '8888888888',
-  '9999999999',
-  '1234567890',
-  '9876543210',
-]);
-const DISPOSABLE_DOMAINS = new Set([
-  'mailinator.com',
-  'tempmail.com',
-  '10minutemail.com',
-  'guerrillamail.com',
-  'throwaway.email',
-  'yopmail.com',
-  'fakeinbox.com',
-]);
+const OFFICIAL_GOV_EMAIL_RE = /^[a-zA-Z0-9._-]+@mah\.gov\.in$/i;
 
 function normalizeMobile(raw) {
   let digits = (raw || '').replace(/[\s\-()]/g, '');
@@ -43,224 +27,285 @@ function normalizeMobile(raw) {
   return digits;
 }
 
-function validateIdentifier(raw, l) {
-  const val = (raw || '').trim();
-  if (!val) return { valid: false, normalized: '', channel: 'sms', error: '' };
-  if (val.includes('@')) {
-    const email = val.toLowerCase();
-    const domain = email.split('@')[1] || '';
-    if (!EMAIL_RE.test(email) || DISPOSABLE_DOMAINS.has(domain)) {
-      return { valid: false, normalized: email, channel: 'email', error: l.invalidEmail };
-    }
-    return { valid: true, normalized: email, channel: 'email', error: '' };
-  }
-  const digits = normalizeMobile(val);
-  if (!INDIAN_MOBILE_RE.test(digits) || DUMMY_PHONES.has(digits) || new Set(digits).size === 1) {
-    return { valid: false, normalized: digits, channel: 'sms', error: l.invalidIdentifier };
-  }
-  return { valid: true, normalized: digits, channel: 'sms', error: '' };
-}
+const PRESEEDED_ACCOUNTS = [
+  {
+    role: 'citizen',
+    name: 'Demo Citizen (Nanded)',
+    mobile: '9822001110',
+    email: 'citizen@nivaaran.gov.in',
+    username: 'citizen',
+    password: 'Citizen@123',
+    aadhaar: '4512-8890-4821',
+    address: 'Plot 42, Vazirabad, Nanded 431601',
+    district: 'Nanded',
+    state: 'Maharashtra',
+    pincode: '431601',
+  },
+  {
+    role: 'officer',
+    name: 'Shri R. Deshmukh',
+    mobile: '9422178901',
+    email: 'officer.nanded@mah.gov.in',
+    username: 'officer',
+    password: 'Officer@123',
+  },
+  {
+    role: 'admin',
+    name: 'District Collectorate Admin',
+    mobile: '9890451233',
+    email: 'admin.nanded@mah.gov.in',
+    username: 'admin',
+    password: 'Admin@123',
+  },
+];
 
 function formatMMSS(totalSec) {
   const s = Math.max(0, totalSec);
-  const mins = String(Math.floor(s / 60)).padStart(2, '0');
-  const secs = String(s % 60).padStart(2, '0');
-  return `${mins}:${secs}`;
+  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
 }
 
-export default function LoginScreen({ lang, setLang, onLogin }) {
+export default function LoginScreen({
+  lang,
+  setLang,
+  initialMode = 'signin',
+  initialRole = 'citizen',
+  onLogin,
+}) {
   const t = TEXT[lang];
-  const l = t.login;
+  const [mode, setMode] = useState(initialMode); // 'signin' | 'signup'
+  const [role, setRole] = useState(initialRole); // 'citizen' | 'officer' | 'admin'
 
-  const [role, setRole] = useState('citizen');
-  const [identifier, setIdentifier] = useState('');
-  const [step, setStep] = useState(1);
+  // Password login state
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [captchaCode, setCaptchaCode] = useState(() => generateCaptchaCode());
+  const [captchaInput, setCaptchaInput] = useState('');
 
-  const [otpDigits, setOtpDigits] = useState(['', '', '', '', '', '']);
-  const [maskedDest, setMaskedDest] = useState('');
-  const [gatewayOtp, setGatewayOtp] = useState(null);
-  const [deliveryMode, setDeliveryMode] = useState(null);
-
-  const [expirySec, setExpirySec] = useState(0);
-  const [cooldownSec, setCooldownSec] = useState(0);
   const [busy, setBusy] = useState(false);
-  const [demoBusy, setDemoBusy] = useState(null);
-  const [serverError, setServerError] = useState('');
-
-  const inputRefs = useRef([]);
-  const validation = validateIdentifier(identifier, l);
+  const [error, setError] = useState('');
 
   useEffect(() => {
-    if (step !== 2) return;
-    const timer = setInterval(() => {
-      setExpirySec((prev) => (prev > 0 ? prev - 1 : 0));
-      setCooldownSec((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [step]);
+    setMode(initialMode);
+  }, [initialMode]);
 
-  const handleSendOtp = async (e) => {
-    if (e) e.preventDefault();
-    if (!validation.valid || busy) return;
+  useEffect(() => {
+    setRole(initialRole);
+  }, [initialRole]);
+
+  const handleInstantLogin = async (targetRole) => {
     setBusy(true);
-    setServerError('');
+    setError('');
     try {
-      const res = await api.sendOtp({
-        identifier: validation.normalized,
-        channel: validation.channel,
-        role,
+      const res = await api.demoLogin(targetRole);
+      const users = loadRegisteredUsers();
+      const citizenProfile =
+        targetRole === 'citizen'
+          ? users[users.length - 1] || {
+              name: 'Rajesh Shinde',
+              mobile: '9823456710',
+              email: 'rajesh.shinde@nanded.in',
+              aadhaar: '4512-8890-4821',
+              address: 'Plot 42, Vazirabad, Nanded 431601',
+              district: 'Nanded',
+              state: 'Maharashtra',
+              pincode: '431601',
+            }
+          : null;
+      onLogin({
+        token: res.token,
+        identifier: citizenProfile?.mobile || res.user.identifier,
+        masked_identifier: citizenProfile
+          ? maskPhoneLocal(citizenProfile.mobile)
+          : res.user.masked_identifier,
+        role: res.user.role,
+        channel: res.user.channel,
+        profile: citizenProfile,
       });
-      setMaskedDest(res.masked_destination || '');
-      setDeliveryMode(res.delivery_mode || null);
-      setGatewayOtp(res.gateway_otp_notice || null);
-      setExpirySec(res.expires_in_seconds || 300);
-      setCooldownSec(30);
-      setOtpDigits(['', '', '', '', '', '']);
-      setStep(2);
-      setTimeout(() => inputRefs.current[0]?.focus(), 50);
     } catch (err) {
-      setServerError(err.message);
+      setError(err.message);
     } finally {
       setBusy(false);
     }
   };
 
-  const handleInstantLogin = async (targetRole) => {
-    setDemoBusy(targetRole);
-    setServerError('');
+  const handlePasswordLogin = async (e) => {
+    e.preventDefault();
+    const idVal = username.trim();
+    if (!idVal || !password.trim()) {
+      setError('Please enter your Mobile / Email / Username and Password.');
+      setCaptchaCode(generateCaptchaCode());
+      setCaptchaInput('');
+      return;
+    }
+
+    // 1. Validate CAPTCHA first; regenerate on every failure
+    if (captchaInput.trim().toUpperCase() !== captchaCode) {
+      setError('Invalid security code (CAPTCHA). Please try again.');
+      setCaptchaCode(generateCaptchaCode());
+      setCaptchaInput('');
+      return;
+    }
+
+    // 2. Strict Official @mah.gov.in Rule for Field Officer & District Admin
+    if (role === 'officer' || role === 'admin') {
+      const emailLow = idVal.toLowerCase();
+      if (!OFFICIAL_GOV_EMAIL_RE.test(emailLow)) {
+        setError('Access Denied: Official portals require a valid @mah.gov.in government email ID.');
+        setCaptchaCode(generateCaptchaCode());
+        setCaptchaInput('');
+        return;
+      }
+
+      const officialUser = emailLow.split('@')[0];
+      const isAdminEmail =
+        officialUser.startsWith('admin.') ||
+        officialUser === 'admin' ||
+        officialUser.startsWith('collector');
+
+      if (role === 'admin' && !isAdminEmail) {
+        setError('Unauthorized role for this account. Use District Admin @mah.gov.in credentials.');
+        setCaptchaCode(generateCaptchaCode());
+        setCaptchaInput('');
+        return;
+      }
+      if (role === 'officer' && isAdminEmail) {
+        setError('Unauthorized role for this account. Admin IDs must sign in under District Admin.');
+        setCaptchaCode(generateCaptchaCode());
+        setCaptchaInput('');
+        return;
+      }
+
+      const expectedPass = `${officialUser}1234`;
+      if (password !== expectedPass) {
+        setError('Invalid official password. Access denied.');
+        setCaptchaCode(generateCaptchaCode());
+        setCaptchaInput('');
+        return;
+      }
+
+      setBusy(true);
+      setError('');
+      try {
+        const res = await api.demoLogin(role);
+        onLogin({
+          token: res.token,
+          identifier: emailLow,
+          masked_identifier: emailLow,
+          role,
+          channel: 'email',
+          profile: null,
+        });
+      } catch (err) {
+        setError(err.message);
+        setCaptchaCode(generateCaptchaCode());
+        setCaptchaInput('');
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
+    // 3. Citizen Login strictly against registered accounts + pre-seeded citizen demo account
+    const normMob = normalizeMobile(idVal);
+    const idLow = idVal.toLowerCase();
+    const savedUsers = loadRegisteredUsers().map((u) => ({
+      ...u,
+      role: 'citizen',
+    }));
+    const citizenAccounts = [
+      ...PRESEEDED_ACCOUNTS.filter((a) => a.role === 'citizen'),
+      ...savedUsers,
+    ];
+
+    const matched = citizenAccounts.find(
+      (u) =>
+        (u.mobile && normalizeMobile(u.mobile) === normMob) ||
+        (u.email && u.email.toLowerCase() === idLow) ||
+        (u.username && u.username.toLowerCase() === idLow) ||
+        (u.name && u.name.toLowerCase() === idLow)
+    );
+
+    if (!matched) {
+      setError('Account not found. Please check your Mobile/Email or click Sign Up to register first.');
+      setCaptchaCode(generateCaptchaCode());
+      setCaptchaInput('');
+      return;
+    }
+
+    if (matched.password !== password) {
+      setError('Invalid password. Please try again.');
+      setCaptchaCode(generateCaptchaCode());
+      setCaptchaInput('');
+      return;
+    }
+
+    setBusy(true);
+    setError('');
     try {
-      const res = await api.demoLogin(targetRole);
+      const res = await api.demoLogin('citizen');
       onLogin({
         token: res.token,
-        identifier: res.user.identifier,
-        masked_identifier: res.user.masked_identifier,
-        role: res.user.role,
-        channel: res.user.channel,
+        identifier: matched.mobile || matched.email,
+        masked_identifier: matched.mobile
+          ? maskPhoneLocal(matched.mobile)
+          : res.user.masked_identifier,
+        role: 'citizen',
+        channel: idVal.includes('@') ? 'email' : 'sms',
+        profile: matched,
       });
     } catch (err) {
-      setServerError(err.message);
+      setError(err.message);
+      setCaptchaCode(generateCaptchaCode());
+      setCaptchaInput('');
     } finally {
-      setDemoBusy(null);
+      setBusy(false);
     }
   };
 
   const handleDigitChange = (idx, val) => {
     const clean = val.replace(/\D/g, '');
     if (!clean) {
-      setOtpDigits((prev) => {
-        const next = [...prev];
-        next[idx] = '';
-        return next;
+      setOtpDigits((p) => {
+        const n = [...p];
+        n[idx] = '';
+        return n;
       });
       return;
     }
     if (clean.length > 1) {
       const chars = clean.slice(0, 6).split('');
-      setOtpDigits((prev) => {
-        const next = [...prev];
+      setOtpDigits((p) => {
+        const n = [...p];
         chars.forEach((ch, offset) => {
-          if (idx + offset < 6) next[idx + offset] = ch;
+          if (idx + offset < 6) n[idx + offset] = ch;
         });
-        return next;
+        return n;
       });
       inputRefs.current[Math.min(idx + chars.length, 5)]?.focus();
       return;
     }
-    setOtpDigits((prev) => {
-      const next = [...prev];
-      next[idx] = clean;
-      return next;
+    setOtpDigits((p) => {
+      const n = [...p];
+      n[idx] = clean;
+      return n;
     });
     if (idx < 5) inputRefs.current[idx + 1]?.focus();
   };
 
-  const handleKeyDown = (idx, e) => {
-    if (e.key === 'Backspace' && !otpDigits[idx] && idx > 0) {
-      inputRefs.current[idx - 1]?.focus();
-    }
-  };
-
-  const handlePaste = (e) => {
-    const pasted = (e.clipboardData.getData('text') || '').replace(/\D/g, '').slice(0, 6);
-    if (pasted.length === 6) {
-      e.preventDefault();
-      setOtpDigits(pasted.split(''));
-      inputRefs.current[5]?.focus();
-    }
-  };
-
-  const fullOtp = otpDigits.join('');
-
-  const handleVerifyOtp = async (e) => {
-    e.preventDefault();
-    if (fullOtp.length !== 6 || busy) return;
-    setBusy(true);
-    setServerError('');
-    try {
-      const res = await api.verifyOtp({
-        identifier: validation.normalized,
-        channel: validation.channel,
-        otp: fullOtp,
-      });
-      onLogin({
-        token: res.token,
-        identifier: res.user.identifier,
-        masked_identifier: res.user.masked_identifier,
-        role: res.user.role,
-        channel: res.user.channel,
-      });
-    } catch (err) {
-      setServerError(err.message);
-      setOtpDigits(['', '', '', '', '', '']);
-      inputRefs.current[0]?.focus();
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleChangeIdentifier = () => {
-    setStep(1);
-    setServerError('');
-    setGatewayOtp(null);
-    setDeliveryMode(null);
-    setOtpDigits(['', '', '', '', '', '']);
-  };
-
-  const roleOptions = [
-    { id: 'citizen', label: l.citizenRole, icon: User },
-    { id: 'officer', label: l.officerRole, icon: Briefcase },
-    { id: 'admin', label: l.adminRole, icon: Shield },
+  const roleTabs = [
+    { id: 'citizen', label: 'Citizen', icon: User },
+    { id: 'officer', label: 'Field Officer', icon: Briefcase },
+    { id: 'admin', label: 'District Admin', icon: Shield },
   ];
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F4F6F9] text-[#1A202C]">
       <div className="h-[3px] w-full bg-[#D96B27]" />
 
-      {/* Top Utility Strip */}
-      <div className="bg-[#071E42] text-white text-xs">
-        <div className="max-w-7xl mx-auto px-4 py-1.5 flex flex-wrap items-center justify-between gap-2">
-          <span className="font-medium tracking-wide">{t.govStrip}</span>
-          <div className="inline-flex items-center border border-white/25 rounded overflow-hidden">
-            {['en', 'mr', 'hi'].map((code, i) => (
-              <button
-                key={code}
-                type="button"
-                onClick={() => setLang(code)}
-                className={`px-2 py-0.5 ${i > 0 ? 'border-l border-white/25' : ''} ${
-                  lang === code ? 'bg-white text-[#0B2C5F] font-bold' : 'hover:bg-white/10'
-                }`}
-              >
-                {code === 'en' ? 'English' : code === 'mr' ? 'मराठी' : 'हिंदी'}
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      {/* Navy Header */}
+      {/* Clean Distraction-Free Government Header (no top nav pills or role switchers) */}
       <div className="bg-[#0B2C5F] text-white border-b border-white/10">
         <div className="max-w-7xl mx-auto px-4 py-4 flex items-center gap-3.5">
-          <div className="w-11 h-11 rounded border border-white/30 bg-white/10 flex items-center justify-center shrink-0">
+          <div className="w-11 h-11 rounded-sm border border-white/30 bg-white/10 flex items-center justify-center shrink-0">
             <svg viewBox="0 0 36 36" className="w-7 h-7 text-amber-300" fill="none" stroke="currentColor" strokeWidth="1.6">
               <circle cx="18" cy="18" r="14" />
               <circle cx="18" cy="18" r="4" />
@@ -274,237 +319,261 @@ export default function LoginScreen({ lang, setLang, onLogin }) {
         </div>
       </div>
 
-      {/* Main Sign-In Card */}
       <main className="flex-1 flex items-center justify-center px-4 py-8">
-        <div className="w-full max-w-4xl gov-card overflow-hidden grid grid-cols-1 md:grid-cols-12">
-          {/* Left Panel */}
-          <div className="md:col-span-5 bg-[#0B2C5F] text-white p-6 flex flex-col justify-between">
-            <div>
-              <div className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded bg-white/10 border border-white/20 text-amber-200 font-semibold mb-4">
-                <ShieldCheck className="w-3.5 h-3.5" />
-                <span>{l.secureNote}</span>
-              </div>
-              <h2 className="text-lg font-bold">{l.heading}</h2>
-              <p className="text-xs text-slate-200 mt-1">{l.subheading}</p>
-
-              <ul className="mt-5 space-y-2.5 text-xs text-slate-100">
-                {l.highlights.map((item, idx) => (
-                  <li key={idx} className="flex items-start gap-2">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0 mt-0.5" />
-                    <span>{item}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-
-            <svg viewBox="0 0 280 70" className="w-full mt-6 opacity-35" fill="none">
-              <path d="M0 64h280" stroke="#93C5FD" strokeWidth="1.5" />
-              <rect x="18" y="34" width="28" height="30" fill="#60A5FA" />
-              <rect x="52" y="22" width="22" height="42" fill="#93C5FD" />
-              <path d="M112 64V36c0-10 8-18 18-18s18 8 18 18v28" fill="#FBBF24" />
-              <circle cx="130" cy="14" r="3" fill="#FDE68A" />
-              <rect x="160" y="30" width="32" height="34" fill="#60A5FA" />
-              <rect x="198" y="40" width="26" height="24" fill="#93C5FD" />
-              <path d="M228 64c8-12 20-12 28 0" stroke="#34D399" strokeWidth="2" />
-            </svg>
-          </div>
-
-          {/* Right Panel: Option A (Quick OTP) + Option B (Instant Role Access) */}
-          <div className="md:col-span-7 p-6 bg-white space-y-5">
-            {/* Role Tabs */}
-            <div>
-              <label className="block text-xs font-semibold text-[#4A5568] mb-2">
-                {l.selectRole}
-              </label>
-              <div className="grid grid-cols-3 gap-2">
-                {roleOptions.map((r) => {
-                  const Icon = r.icon;
-                  const active = role === r.id;
-                  return (
-                    <button
-                      key={r.id}
-                      type="button"
-                      disabled={step === 2}
-                      onClick={() => {
-                        setRole(r.id);
-                        setServerError('');
-                      }}
-                      className={`flex flex-col items-center justify-center gap-1 py-2 px-2 rounded border text-[11px] font-semibold transition-colors ${
-                        active
-                          ? 'bg-[#0B2C5F] border-[#0B2C5F] text-white'
-                          : 'bg-[#F4F6F9] border-gov-border text-[#1A202C] hover:bg-slate-100'
-                      } disabled:opacity-60`}
-                    >
-                      <Icon className="w-3.5 h-3.5" />
-                      <span className="text-center leading-tight">{r.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Option A: Quick OTP Login */}
-            {step === 1 ? (
-              <form onSubmit={handleSendOtp} className="space-y-3 text-sm">
-                <div>
-                  <label className="block text-xs font-semibold text-[#4A5568] mb-1">
-                    {l.mobileLabel}
-                  </label>
-                  <input
-                    type="text"
-                    value={identifier}
-                    onChange={(e) => {
-                      setIdentifier(e.target.value);
-                      setServerError('');
-                    }}
-                    placeholder={l.mobilePlaceholder}
-                    className="w-full border border-gov-border rounded px-3 py-2 bg-white focus:outline-none focus:border-[#0B2C5F]"
-                  />
-                  {validation.error && (
-                    <p className="text-[11px] text-red-700 font-medium mt-1">{validation.error}</p>
-                  )}
+        {mode === 'signup' ? (
+          <RegistrationForm
+            onComplete={onLogin}
+            onCancel={() => {
+              setMode('signin');
+              setError('');
+            }}
+          />
+        ) : (
+          <div className="w-full max-w-5xl gov-card gov-panel-accent overflow-hidden grid grid-cols-1 md:grid-cols-12">
+            {/* LEFT COLUMN: CPGRAMS-Style Clean White Civic Cards */}
+            <div
+              className="md:col-span-5 p-6 flex flex-col justify-between space-y-4 border-r border-slate-200"
+              style={{
+                backgroundColor: '#f8fafc',
+                backgroundImage: 'radial-gradient(#cbd5e1 1.4px, transparent 1.4px)',
+                backgroundSize: '22px 22px',
+              }}
+            >
+              {/* Card 1: Main White Hero Block — A ONE-STOP CIVIC PLATFORM */}
+              <div className="bg-white border border-slate-200 rounded-xl shadow-sm p-5 space-y-4">
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-lg bg-[#0B2C5F] text-amber-300 flex items-center justify-center shrink-0">
+                    <ShieldCheck className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <div className="text-[10px] font-mono uppercase tracking-wider text-[#D96B27] font-bold">
+                      GIGW 3.0 · Nanded Collectorate
+                    </div>
+                    <h2 className="text-base font-extrabold text-[#0B2C5F] leading-snug">
+                      NIVAARAN — ONE-STOP CIVIC PLATFORM
+                    </h2>
+                    <p className="text-xs text-[#4A5568] mt-0.5">
+                      For Citizens of Nanded District to Lodge &amp; Track Municipal Grievances
+                    </p>
+                  </div>
                 </div>
 
-                {serverError && (
-                  <div className="text-xs text-red-800 bg-red-50 border border-red-200 rounded px-3 py-2 font-medium">
-                    {serverError}
+                <div className="space-y-2.5 pt-2 border-t border-slate-100">
+                  <div className="flex items-start gap-2.5 p-2.5 rounded-lg bg-[#F8FAFC] border border-slate-200">
+                    <CheckCircle2 className="w-4 h-4 text-[#1E6B3A] shrink-0 mt-0.5" />
+                    <div>
+                      <div className="text-xs font-bold text-[#0B2C5F]">
+                        100% Photo-Verified Closures
+                      </div>
+                      <div className="text-[11px] text-[#4A5568]">
+                        Mandatory Before &amp; After geo-tagged field evidence.
+                      </div>
+                    </div>
                   </div>
-                )}
 
-                <button
-                  type="submit"
-                  disabled={!validation.valid || busy}
-                  className="w-full py-2.5 rounded bg-[#0B2C5F] hover:bg-[#071E42] text-white font-semibold text-sm disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  {busy ? l.sendingOtp : l.sendOtpBtn}
-                </button>
-              </form>
-            ) : (
-              <form onSubmit={handleVerifyOtp} className="space-y-3.5 text-sm">
-                <div className="bg-emerald-50/70 border border-emerald-200 rounded px-3 py-2 text-xs space-y-1">
-                  <div className="text-[#1A202C]">
-                    {l.otpSentTo}{' '}
-                    <strong className="font-mono text-[#0B2C5F]">{maskedDest}</strong>.{' '}
-                    {deliveryMode === 'smtp_email' ? l.checkInboxNote : ''}
+                  <div className="flex items-start gap-2.5 p-2.5 rounded-lg bg-[#F8FAFC] border border-slate-200">
+                    <CheckCircle2 className="w-4 h-4 text-[#1E6B3A] shrink-0 mt-0.5" />
+                    <div>
+                      <div className="text-xs font-bold text-[#0B2C5F]">
+                        Offline-First Filing &amp; Sync
+                      </div>
+                      <div className="text-[11px] text-[#4A5568]">
+                        Save drafts without internet; auto-sync when online.
+                      </div>
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleChangeIdentifier}
-                    className="text-[#0B2C5F] font-semibold underline"
-                  >
-                    {l.changeIdentifier}
-                  </button>
+
+                  <div className="flex items-start gap-2.5 p-2.5 rounded-lg bg-[#F8FAFC] border border-slate-200">
+                    <CheckCircle2 className="w-4 h-4 text-[#1E6B3A] shrink-0 mt-0.5" />
+                    <div>
+                      <div className="text-xs font-bold text-[#0B2C5F]">
+                        Time-Bound SLA &amp; Proof Receipts
+                      </div>
+                      <div className="text-[11px] text-[#4A5568]">
+                        Transparent tracking with 1-tap Right to Dispute.
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Card 2: 3-Step Grievance Redressal Process & Helpline Strip */}
+              <div className="bg-white border border-slate-200 rounded-xl shadow-sm p-4 space-y-3">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-[#0B2C5F]">
+                  3-Step Grievance Redressal Process
+                </div>
+                <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className="p-2 rounded-lg bg-[#F8FAFC] border border-slate-200">
+                    <div className="w-6 h-6 mx-auto rounded-full bg-[#0B2C5F] text-white text-[11px] font-bold flex items-center justify-center mb-1">
+                      1
+                    </div>
+                    <div className="text-[10px] font-semibold text-[#1A202C] leading-tight">
+                      Lodge with Photo
+                    </div>
+                  </div>
+                  <div className="p-2 rounded-lg bg-[#F8FAFC] border border-slate-200">
+                    <div className="w-6 h-6 mx-auto rounded-full bg-[#D96B27] text-white text-[11px] font-bold flex items-center justify-center mb-1">
+                      2
+                    </div>
+                    <div className="text-[10px] font-semibold text-[#1A202C] leading-tight">
+                      Geo-Verified Action
+                    </div>
+                  </div>
+                  <div className="p-2 rounded-lg bg-[#F8FAFC] border border-slate-200">
+                    <div className="w-6 h-6 mx-auto rounded-full bg-[#1E6B3A] text-white text-[11px] font-bold flex items-center justify-center mb-1">
+                      3
+                    </div>
+                    <div className="text-[10px] font-semibold text-[#1A202C] leading-tight">
+                      Civic Proof Receipt
+                    </div>
+                  </div>
                 </div>
 
-                {/* Inline Local SMS/Email Gateway Delivery Notice (only when SMTP/SMS offline) */}
-                {deliveryMode === 'local_gateway' && gatewayOtp && (
-                  <div className="bg-amber-50 border border-amber-300 rounded px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-semibold text-amber-900">{l.localGatewayTitle}</span>
-                    <span className="text-amber-950 font-mono">
-                      {l.localGatewayCode}{' '}
-                      <strong className="px-1.5 py-0.5 bg-white border border-amber-300 rounded text-sm tracking-widest">
-                        {gatewayOtp}
-                      </strong>
-                    </span>
-                  </div>
-                )}
+                <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[10px] font-mono text-[#4A5568]">
+                  <span>24×7 Helpline: 1800-233-4567</span>
+                  <span className="text-[#1E6B3A] font-semibold">GIGW 3.0</span>
+                </div>
 
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label className="text-xs font-semibold text-[#4A5568]">
-                      {l.enterOtpLabel}
-                    </label>
-                    <span className="text-xs font-mono text-[#D96B27] font-semibold">
-                      {l.expiresIn} {formatMMSS(expirySec)}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-6 gap-2" onPaste={handlePaste}>
-                    {otpDigits.map((digit, idx) => (
-                      <input
-                        key={idx}
-                        ref={(el) => {
-                          inputRefs.current[idx] = el;
+                <div className="flex items-center justify-center gap-1.5 pt-0.5" aria-hidden="true">
+                  <span className="w-4 h-1.5 rounded-full bg-[#0B2C5F]" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-slate-300" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-slate-300" />
+                </div>
+              </div>
+            </div>
+
+            {/* RIGHT COLUMN: CPGRAMS-Style User Login Card */}
+            <div className="md:col-span-7 p-6 bg-white flex flex-col justify-between">
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
+                  <h2 className="text-lg font-bold text-[#0B2C5F]">User Login</h2>
+                  <span className="text-[11px] font-mono text-[#4A5568]">
+                    {role === 'citizen' ? 'Citizen Credentials + CAPTCHA' : 'Official @mah.gov.in + CAPTCHA'}
+                  </span>
+                </div>
+
+                {/* Role Selector Tabs */}
+                <div className="grid grid-cols-3 gap-2">
+                  {roleTabs.map((r) => {
+                    const Icon = r.icon;
+                    const active = role === r.id;
+                    return (
+                      <button
+                        key={r.id}
+                        type="button"
+                        onClick={() => {
+                          setRole(r.id);
+                          setError('');
                         }}
-                        type="text"
-                        inputMode="numeric"
-                        maxLength={6}
-                        value={digit}
-                        onChange={(e) => handleDigitChange(idx, e.target.value)}
-                        onKeyDown={(e) => handleKeyDown(idx, e)}
-                        className="w-full h-11 text-center text-lg font-bold font-mono border border-gov-border rounded bg-white focus:outline-none focus:border-[#0B2C5F] focus:ring-1 focus:ring-[#0B2C5F]"
-                        aria-label={`OTP digit ${idx + 1}`}
-                      />
-                    ))}
-                  </div>
+                        className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-sm border text-xs font-semibold transition-colors ${
+                          active
+                            ? 'bg-[#0B2C5F] border-[#0B2C5F] text-white'
+                            : 'bg-[#F4F6F9] border-slate-300 text-[#1A202C] hover:bg-slate-100'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                        <span>{r.label}</span>
+                      </button>
+                    );
+                  })}
                 </div>
 
-                {serverError && (
-                  <div className="text-xs text-red-800 bg-red-50 border border-red-200 rounded px-3 py-2 font-medium">
-                    {serverError}
+                <form onSubmit={handlePasswordLogin} className="space-y-3 text-sm">
+                  <div>
+                    <label className="block text-xs font-semibold text-[#4A5568] mb-1">
+                      {role === 'citizen'
+                        ? 'Mobile No / Email ID / Username *'
+                        : 'Official Government Email (@mah.gov.in) *'}
+                    </label>
+                    <input
+                      required
+                      type="text"
+                      value={username}
+                      onChange={(e) => {
+                        setUsername(e.target.value);
+                        setError('');
+                      }}
+                      placeholder={
+                        role === 'citizen'
+                          ? '98XXXXXXXX or name@example.com'
+                          : role === 'officer'
+                          ? 'officer.nanded@mah.gov.in'
+                          : 'admin.nanded@mah.gov.in'
+                      }
+                      className="w-full border border-slate-300 rounded-sm px-3 py-2 bg-white focus:outline-none focus:border-[#0B2C5F]"
+                    />
                   </div>
-                )}
 
-                <button
-                  type="submit"
-                  disabled={fullOtp.length !== 6 || busy || expirySec === 0}
-                  className="w-full py-2.5 rounded bg-[#1E6B3A] hover:bg-emerald-800 text-white font-semibold text-sm disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  {busy ? l.verifying : l.verifyBtn}
-                </button>
+                  <div>
+                    <label className="block text-xs font-semibold text-[#4A5568] mb-1">
+                      Password *
+                    </label>
+                    <input
+                      required
+                      type="password"
+                      value={password}
+                      onChange={(e) => {
+                        setPassword(e.target.value);
+                        setError('');
+                      }}
+                      placeholder={
+                        role === 'citizen'
+                          ? 'Enter password'
+                          : 'Enter <username>1234'
+                      }
+                      className="w-full border border-slate-300 rounded-sm px-3 py-2 bg-white focus:outline-none focus:border-[#0B2C5F]"
+                    />
+                  </div>
 
-                <div className="flex items-center justify-center">
+                  <SecurityCaptcha
+                    code={captchaCode}
+                    onRefresh={() => {
+                      setCaptchaCode(generateCaptchaCode());
+                      setCaptchaInput('');
+                    }}
+                    value={captchaInput}
+                    onChange={(v) => {
+                      setCaptchaInput(v);
+                      setError('');
+                    }}
+                    label="Security code *"
+                  />
+
+                  {error && (
+                    <div className="text-xs text-red-800 bg-red-50 border border-red-300 rounded-sm px-3 py-2 font-medium">
+                      {error}
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-sm bg-[#0B2C5F] hover:bg-[#071E42] text-white font-semibold text-sm disabled:opacity-50"
+                  >
+                    <LogIn className="w-4 h-4" />
+                    <span>{busy ? 'Signing in...' : 'Login'}</span>
+                  </button>
+                </form>
+              </div>
+
+              {role === 'citizen' && (
+                <div className="mt-5 pt-3 border-t border-slate-200 text-center text-xs text-[#4A5568]">
+                  Don't have an account?{' '}
                   <button
                     type="button"
-                    disabled={cooldownSec > 0 || busy}
-                    onClick={handleSendOtp}
-                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0B2C5F] disabled:text-[#4A5568] disabled:cursor-not-allowed"
+                    onClick={() => {
+                      setMode('signup');
+                      setError('');
+                    }}
+                    className="text-[#0B2C5F] font-bold underline hover:text-[#D96B27]"
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    <span>
-                      {cooldownSec > 0 ? `${l.resendIn} ${cooldownSec}s` : l.resendOtp}
-                    </span>
+                    Click here to sign up
                   </button>
                 </div>
-              </form>
-            )}
-
-            {/* Option B: Instant Portal Access (Hackathon Evaluation Mode) */}
-            <div className="pt-4 border-t border-gov-border space-y-2">
-              <div className="text-xs font-semibold text-[#4A5568]">{l.instantHeading}</div>
-              <div className="space-y-1.5">
-                <button
-                  type="button"
-                  disabled={Boolean(demoBusy)}
-                  onClick={() => handleInstantLogin('citizen')}
-                  className="w-full text-left px-3 py-2 rounded border border-emerald-200 bg-emerald-50/50 hover:bg-emerald-100/70 transition-colors disabled:opacity-60"
-                >
-                  <div className="text-xs font-bold text-[#1E6B3A]">{l.instantCitizen}</div>
-                  <div className="text-[11px] text-[#4A5568]">{l.instantCitizenDesc}</div>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={Boolean(demoBusy)}
-                  onClick={() => handleInstantLogin('officer')}
-                  className="w-full text-left px-3 py-2 rounded border border-blue-200 bg-blue-50/50 hover:bg-blue-100/70 transition-colors disabled:opacity-60"
-                >
-                  <div className="text-xs font-bold text-[#0B2C5F]">{l.instantOfficer}</div>
-                  <div className="text-[11px] text-[#4A5568]">{l.instantOfficerDesc}</div>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={Boolean(demoBusy)}
-                  onClick={() => handleInstantLogin('admin')}
-                  className="w-full text-left px-3 py-2 rounded border border-amber-200 bg-amber-50/50 hover:bg-amber-100/70 transition-colors disabled:opacity-60"
-                >
-                  <div className="text-xs font-bold text-[#D96B27]">{l.instantAdmin}</div>
-                  <div className="text-[11px] text-[#4A5568]">{l.instantAdminDesc}</div>
-                </button>
-              </div>
+              )}
             </div>
           </div>
-        </div>
+        )}
       </main>
 
       <footer className="bg-[#0B2C5F] text-slate-200 text-xs py-3 border-t border-gov-border">

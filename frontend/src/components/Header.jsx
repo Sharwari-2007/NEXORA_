@@ -3,32 +3,38 @@ import {
   Wifi,
   WifiOff,
   ShieldCheck,
-  FileText,
-  Briefcase,
   Settings,
   ClipboardCheck,
   LogOut,
   User,
 } from 'lucide-react';
 import { TEXT } from '../i18n';
+import { t as tr } from '../i18n/translations';
 
 export default function Header({
   lang,
   setLang,
-  activeTab,
-  setActiveTab,
+  adminSubTab,
+  setAdminSubTab,
   isOnline,
   pendingSyncCount,
   systemState,
   userSession,
   onLogout,
+  onSwitchRole,
 }) {
   const t = TEXT[lang];
   const effectiveOnline = isOnline;
+  const role = userSession?.role || 'citizen';
 
-  const navItems = [
-    { id: 'citizen', label: t.tabs.citizen, icon: FileText },
-    { id: 'officer', label: t.tabs.officer, icon: Briefcase },
+  const roleBadgeLabel =
+    role === 'admin'
+      ? tr(lang, 'roleBadgeAdmin')
+      : role === 'officer'
+      ? `${tr(lang, 'roleBadgeOfficer')} · ${userSession?.masked_identifier || ''}`
+      : `${tr(lang, 'roleBadgeCitizen')} · ${userSession?.masked_identifier || ''}`;
+
+  const adminNavItems = [
     { id: 'admin', label: t.tabs.admin, icon: Settings },
     { id: 'audit', label: t.tabs.audit, icon: ClipboardCheck },
   ];
@@ -46,7 +52,7 @@ export default function Header({
           <div className="flex flex-wrap items-center gap-3">
             {/* Passive Network Connectivity Status Badge */}
             <span
-              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded border text-xs font-medium ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-sm border text-xs font-medium ${
                 effectiveOnline
                   ? 'bg-[#1E6B3A] border-emerald-400/40 text-white'
                   : 'bg-[#D96B27] border-amber-300 text-white'
@@ -55,14 +61,14 @@ export default function Header({
               {effectiveOnline ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
               <span>{effectiveOnline ? t.onlineBadge : t.offlineBadge}</span>
               {pendingSyncCount > 0 && (
-                <span className="ml-1 px-1.5 py-0.2 bg-white text-[#0B2C5F] rounded font-bold">
+                <span className="ml-1 px-1.5 py-0.2 bg-white text-[#0B2C5F] rounded-sm font-bold">
                   {pendingSyncCount} {t.queued}
                 </span>
               )}
             </span>
 
             {/* Trilingual Toggle (English / मराठी / हिंदी) */}
-            <div className="inline-flex items-center border border-white/25 rounded overflow-hidden">
+            <div className="inline-flex items-center border border-white/25 rounded-sm overflow-hidden">
               <button
                 type="button"
                 onClick={() => setLang('en')}
@@ -87,42 +93,24 @@ export default function Header({
             </div>
 
             {userSession && (
-              <div className="inline-flex items-center gap-2 pl-2 border-l border-white/25">
-                <span className="inline-flex items-center gap-1 text-slate-200">
-                  <User className="w-3.5 h-3.5 text-amber-300" />
-                  <span className="font-mono font-semibold">
-                    {userSession.masked_identifier || userSession.name}
-                  </span>
-                  <span className="text-[11px] text-slate-300">
-                    (
-                    {userSession.role === 'citizen'
-                      ? t.roleCitizen
-                      : userSession.role === 'admin'
-                      ? t.roleAdmin
-                      : t.roleOfficer}
-                    )
-                  </span>
-                </span>
-                <button
-                  type="button"
-                  onClick={onLogout}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/10 hover:bg-[#D96B27] border border-white/25 text-white font-semibold transition-colors"
-                >
-                  <LogOut className="w-3 h-3" />
-                  <span>{t.logout}</span>
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={onLogout}
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-sm bg-[#D96B27] hover:bg-amber-700 border border-amber-300/60 text-white font-semibold transition-colors"
+              >
+                <LogOut className="w-3 h-3" />
+                <span>{tr(lang, 'logout')}</span>
+              </button>
             )}
           </div>
         </div>
       </div>
 
-      {/* Primary Official Navy Header */}
+      {/* Primary Official Navy Header with Active Role Badge */}
       <div className="bg-[#0B2C5F] text-white">
         <div className="max-w-7xl mx-auto px-4 py-3.5 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3.5">
-            {/* State Administrative Emblem Placeholder */}
-            <div className="w-11 h-11 rounded border border-white/30 bg-white/10 flex items-center justify-center shrink-0">
+            <div className="w-11 h-11 rounded-sm border border-white/30 bg-white/10 flex items-center justify-center shrink-0">
               <svg viewBox="0 0 36 36" className="w-7 h-7 text-amber-300" fill="none" stroke="currentColor" strokeWidth="1.6">
                 <circle cx="18" cy="18" r="14" />
                 <circle cx="18" cy="18" r="4" />
@@ -132,7 +120,7 @@ export default function Header({
             <div>
               <div className="flex items-center gap-2.5">
                 <h1 className="text-xl font-bold tracking-tight">{t.portalTitle}</h1>
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-semibold bg-[#1E6B3A] border border-emerald-400/40 rounded">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-semibold bg-[#1E6B3A] border border-emerald-400/40 rounded-sm">
                   <ShieldCheck className="w-3.5 h-3.5" />
                   {t.activePolicy}: {systemState?.active_policy_version || 'V1'}
                 </span>
@@ -140,33 +128,42 @@ export default function Header({
               <p className="text-xs text-slate-200 mt-0.5">{t.portalSubtitle}</p>
             </div>
           </div>
+
+          {userSession && (
+            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-sm bg-[#071E42] border border-white/25 text-xs font-mono tracking-wide text-amber-200">
+              <User className="w-3.5 h-3.5 text-amber-300" />
+              <span>{roleBadgeLabel}</span>
+            </div>
+          )}
         </div>
       </div>
 
-      {/* Clean 4-Tab Role Navigation */}
-      <nav className="bg-white border-t border-gov-border">
-        <div className="max-w-7xl mx-auto px-4 flex flex-wrap gap-1">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`inline-flex items-center gap-2 px-4 py-3 text-sm font-semibold border-b-2 transition-colors ${
-                  active
-                    ? 'border-[#0B2C5F] text-[#0B2C5F] bg-[#F4F6F9]'
-                    : 'border-transparent text-[#4A5568] hover:text-[#0B2C5F] hover:bg-slate-50'
-                }`}
-              >
-                <Icon className="w-4 h-4" />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+      {/* Isolated Navigation: ONLY District Admin sees 2 sub-tabs (Policy Console + Audit & Export) */}
+      {role === 'admin' && (
+        <nav className="bg-white border-t border-gov-border">
+          <div className="max-w-7xl mx-auto px-4 flex flex-wrap gap-1">
+            {adminNavItems.map((item) => {
+              const Icon = item.icon;
+              const active = adminSubTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setAdminSubTab(item.id)}
+                  className={`inline-flex items-center gap-2 px-4 py-3 text-sm font-semibold border-b-2 transition-colors ${
+                    active
+                      ? 'border-[#0B2C5F] text-[#0B2C5F] bg-[#F4F6F9]'
+                      : 'border-transparent text-[#4A5568] hover:text-[#0B2C5F] hover:bg-slate-50'
+                  }`}
+                >
+                  <Icon className="w-4 h-4" />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+      )}
     </header>
   );
 }
