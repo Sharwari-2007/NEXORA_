@@ -127,33 +127,98 @@ export default function AuditExportView({
               </tr>
             </thead>
             <tbody>
-              {auditLogs.map((log) => (
-                <tr key={log.id} className="even:bg-[#F4F6F9]">
-                  <td className="p-2 border border-gov-border font-mono">{log.id}</td>
-                  <td className="p-2 border border-gov-border font-mono whitespace-nowrap">
-                    {log.timestamp.slice(0, 19).replace('T', ' ')}
-                  </td>
-                  <td className="p-2 border border-gov-border font-semibold">{log.actor}</td>
-                  <td className="p-2 border border-gov-border">
-                    <span
-                      className={`px-1.5 py-0.5 rounded font-mono text-[11px] font-semibold ${
-                        log.action_type.includes('BLOCKED') ||
-                        log.action_type.includes('REJECTED') ||
-                        log.action_type.includes('LOOP') ||
-                        log.action_type.includes('CRITICAL')
-                          ? 'bg-red-100 text-red-900'
-                          : 'bg-slate-100 text-[#0B2C5F]'
-                      }`}
-                    >
-                      {log.action_type}
-                    </span>
-                  </td>
-                  <td className="p-2 border border-gov-border font-mono">
-                    {log.grievance_id || '—'}
-                  </td>
-                  <td className="p-2 border border-gov-border">{log.summary}</td>
-                </tr>
-              ))}
+              {auditLogs.map((log) => {
+                const isQuarantined =
+                  log.actor === 'SECURITY_GUARD' ||
+                  log.action_type?.includes('INJECTION') ||
+                  log.action_type?.includes('QUARANTINED');
+                const det = log.details || {};
+                const preview =
+                  det.quarantined_preview ||
+                  (det.quarantined_directives && det.quarantined_directives.join(' | ')) ||
+                  det.masked_message ||
+                  '';
+                return (
+                  <tr key={log.id} className="even:bg-[#F4F6F9] align-top">
+                    <td className="p-2 border border-gov-border font-mono">{log.id}</td>
+                    <td className="p-2 border border-gov-border font-mono whitespace-nowrap">
+                      {log.timestamp.slice(0, 19).replace('T', ' ')}
+                    </td>
+                    <td className="p-2 border border-gov-border font-semibold">{log.actor}</td>
+                    <td className="p-2 border border-gov-border">
+                      {isQuarantined ? (
+                        <span className="gov-stamp bg-red-100 border-red-400 text-red-900">
+                          QUARANTINED
+                        </span>
+                      ) : log.action_type === 'EVIDENCE_REUSE_BLOCKED' ? (
+                        <span className="gov-stamp bg-red-100 border-red-500 text-red-950">
+                          EVIDENCE_REUSE_BLOCKED
+                        </span>
+                      ) : log.action_type === 'DUPLICATE_MERGED_INTO_MASTER' ? (
+                        <span className="gov-stamp bg-indigo-50 border-indigo-400 text-indigo-900">
+                          DUPLICATE_MERGED_INTO_MASTER
+                        </span>
+                      ) : log.action_type === 'AI_48H_CLUSTER_ASSIGNED' ? (
+                        <span className="gov-stamp bg-blue-50 border-blue-400 text-[#0B2C5F]">
+                          AI_48H_CLUSTER_ASSIGNED
+                        </span>
+                      ) : log.action_type === 'CLUSTER_RESOLUTION_PROPAGATED' ? (
+                        <span className="gov-stamp bg-emerald-50 border-emerald-400 text-[#1E6B3A]">
+                          CLUSTER_RESOLUTION_PROPAGATED
+                        </span>
+                      ) : log.action_type === 'DRAFT_LINKED_TO_CLUSTER' ? (
+                        <span className="gov-stamp bg-blue-50 border-blue-400 text-[#0B2C5F]">
+                          DRAFT_LINKED_TO_CLUSTER
+                        </span>
+                      ) : log.action_type === 'CITIZEN_DISPUTE_REOPENED' ? (
+                        <span className="gov-stamp bg-red-100 border-red-400 text-red-900">
+                          CITIZEN_DISPUTE_REOPENED
+                        </span>
+                      ) : log.action_type === 'CITIZEN_RECEIPT_CONFIRMED' ? (
+                        <span className="gov-stamp bg-emerald-50 border-emerald-400 text-[#1E6B3A]">
+                          CITIZEN_RECEIPT_CONFIRMED
+                        </span>
+                      ) : (
+                        <span
+                          className={`px-1.5 py-0.5 rounded-sm font-mono text-[11px] font-semibold ${
+                            log.action_type.includes('BLOCKED') ||
+                            log.action_type.includes('REJECTED') ||
+                            log.action_type.includes('LOOP') ||
+                            log.action_type.includes('CRITICAL')
+                              ? 'bg-red-100 text-red-900'
+                              : 'bg-slate-100 text-[#0B2C5F]'
+                          }`}
+                        >
+                          {log.action_type}
+                        </span>
+                      )}
+                    </td>
+                    <td className="p-2 border border-gov-border font-mono">
+                      {log.grievance_id || '—'}
+                    </td>
+                    <td className="p-2 border border-gov-border space-y-1.5">
+                      <div className="font-medium text-[#1A202C]">
+                        {det.detection_reason || log.summary}
+                      </div>
+                      {isQuarantined && preview && (
+                        <div className="bg-slate-900 text-amber-200 font-mono text-[11px] p-2 rounded-sm max-w-xl overflow-x-auto">
+                          <div className="flex items-center justify-between gap-2 mb-0.5">
+                            <span className="text-[9px] text-emerald-400 font-bold tracking-wider">
+                              NON-EXECUTABLE / SANITIZED
+                            </span>
+                            {det.source_vectors && (
+                              <span className="text-[9px] text-slate-300">
+                                Vector: {det.source_vectors.join(', ')}
+                              </span>
+                            )}
+                          </div>
+                          <div>[QUARANTINED RAW SNIPPET]: &quot;{preview}&quot;</div>
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
