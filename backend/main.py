@@ -39,7 +39,9 @@ from database import (
     seed_demo_data,
 )
 from excel_export import build_audit_workbook
+from firewall import inspect_grievance_submission
 from forensics import SAMPLE_DIR, analyze_evidence, decode_base64_image
+from ai_cluster_engine import assign_48h_cluster, MODEL_VERSION as CLUSTER_MODEL_VERSION
 from sahayak import handle_sahayak_chat
 from security import inspect_and_sanitize, mask_grievance_record
 from voice_parser import parse_voice_transcript
@@ -66,6 +68,34 @@ def on_startup() -> None:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+def require_roles(
+    authorization: Optional[str],
+    allowed_roles: set[str],
+    token_query: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Verify signed HS256 Bearer token (or ?token= for downloads) and enforce role."""
+    raw_token = None
+    if authorization and authorization.startswith("Bearer "):
+        raw_token = authorization.split(" ", 1)[1].strip()
+    elif token_query:
+        raw_token = token_query.strip()
+
+    if not raw_token:
+        raise HTTPException(status_code=401, detail="Authentication token required.")
+
+    payload = decode_session_token(raw_token)
+    if not payload:
+        raise HTTPException(status_code=401, detail="Invalid or expired session token.")
+
+    role = payload.get("role")
+    if role not in allowed_roles:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Forbidden: role '{role}' cannot access this resource. Required: {sorted(allowed_roles)}.",
+        )
+    return payload
+
+
 def get_simulated_now(conn) -> tuple[datetime, int]:
     row_offset = conn.execute(
         "SELECT value FROM system_state WHERE key = 'simulated_clock_offset_days'"
@@ -129,6 +159,31 @@ def serialize_grievance(conn, row, authorized: bool = False) -> Dict[str, Any]:
     rec["clock_triggers_applied"] = json.loads(rec.pop("clock_triggers_applied_json", "[]"))
     rec["history"] = json.loads(rec.pop("history_json", "[]"))
     rec["is_silent_citizen_flagged"] = bool(rec["is_silent_citizen_flagged"])
+    rec["is_cluster_lead"] = bool(rec.get("is_cluster_lead", 1))
+    rec["cluster_id"] = rec.get("cluster_id") or f"CLST-{rec['id']}"
+    rec["cluster_confidence"] = float(
+        rec.get("cluster_confidence") if rec.get("cluster_confidence") is not None else 1.0
+    )
+    rec["reporter_id"] = rec.get("reporter_id") or ""
+    cid = rec["cluster_id"]
+    cluster_count = conn.execute(
+        "SELECT COUNT(*) FROM grievances WHERE cluster_id = ?",
+        (cid,),
+    ).fetchone()[0]
+    rec["cluster_size"] = int(cluster_count)
+    rec["corroborating_count"] = max(0, int(cluster_count) - 1)
+    # Unified combined report tracking (no raw PII of other citizens exposed)
+    raw_reporters = json.loads(rec.pop("reporters_json", "[]") or "[]")
+    rec["reporters"] = [
+        {
+            "reporter_id": r.get("reporter_id", ""),
+            "submitted_at": r.get("submitted_at", ""),
+            "note": r.get("note", ""),
+        }
+        for r in raw_reporters
+    ]
+    rec["report_count"] = max(int(rec.get("report_count") or 1), len(rec["reporters"]) or 1, int(cluster_count))
+    rec["priority_score"] = max(int(rec.get("priority_score") or 1), rec["report_count"])
 
     tasks = conn.execute(
         "SELECT * FROM department_tasks WHERE grievance_id = ? ORDER BY task_code",
@@ -157,10 +212,14 @@ class GrievanceCreate(BaseModel):
     location_text: str
     latitude: Optional[float] = None
     longitude: Optional[float] = None
+    before_photo_url: Optional[str] = None
+    before_photo_base64: Optional[str] = None
+    before_photo_filename: Optional[str] = None
     citizen_name: str
     citizen_phone: str
     citizen_aadhaar: str = "0000-0000-0000"
     citizen_address: str = "Nanded"
+    reporter_id: Optional[str] = None
     extra_fields: Dict[str, Any] = Field(default_factory=dict)
     multi_department: bool = False
 
@@ -169,8 +228,33 @@ class ExtraFieldsPatch(BaseModel):
     extra_fields: Dict[str, Any]
 
 
+class ClusterLinkRequest(BaseModel):
+    idempotency_key: Optional[str] = None
+    title: Optional[str] = ""
+    description: Optional[str] = ""
+    category: Optional[str] = None
+    ward: Optional[str] = None
+    geo_grid: Optional[str] = None
+    location_text: Optional[str] = ""
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    before_photo_url: Optional[str] = None
+    before_photo_base64: Optional[str] = None
+    before_photo_filename: Optional[str] = None
+    citizen_name: str = "Verified Citizen"
+    citizen_phone: str = "9823456710"
+    citizen_aadhaar: str = "0000-0000-0000"
+    citizen_address: str = "Nanded"
+    source: str = "form"  # "form" | "offline_draft" | "offline_queue"
+
+
 class DisputeRequest(BaseModel):
     reason: str = Field(..., min_length=3)
+
+
+class SatisfactionRequest(BaseModel):
+    rating: int = Field(5, ge=1, le=5)
+    note: Optional[str] = ""
 
 
 class TaskStatusUpdate(BaseModel):
@@ -189,6 +273,21 @@ class EvidenceSubmitRequest(BaseModel):
     before_image_base64: Optional[str] = None
     photo_lat: Optional[float] = None
     photo_lng: Optional[float] = None
+    work_progress_summary: Optional[str] = None
+    visual_delta_pct: Optional[int] = None
+
+
+class CloseGrievanceRequest(BaseModel):
+    work_progress_summary: Optional[str] = None
+    visual_delta_pct: Optional[int] = None
+    gps_offset_meters: Optional[int] = None
+
+
+class ReuseBlockedRequest(BaseModel):
+    grievance_id: str
+    matched_case_id: str
+    dhash: Optional[str] = ""
+    hamming_distance: int = 0
 
 
 class VoiceParseRequest(BaseModel):
@@ -564,10 +663,31 @@ def create_grievance(payload: GrievanceCreate):
             {"department": "Public Works", "sla_days": 5, "required_fields": []},
         )
 
-        # Extension 02: Prompt Injection & Policy Guard
-        sanitized_desc, quarantined = inspect_and_sanitize(payload.description)
-        sanitized_title, quarantined_title = inspect_and_sanitize(payload.title)
-        all_quarantined = quarantined + quarantined_title
+        # Decode uploaded Before image early so firewall can inspect EXIF metadata
+        uploaded_img = None
+        if payload.before_photo_base64:
+            uploaded_img = decode_base64_image(payload.before_photo_base64)
+
+        # Mandatory Baseline "Before" Photo Evidence Check
+        has_before_url = bool((payload.before_photo_url or "").strip())
+        if not has_before_url and uploaded_img is None:
+            raise HTTPException(
+                status_code=422,
+                detail="Registration Blocked: Baseline 'Before' photo evidence of the affected area is mandatory so the Field Officer can verify and compare repair work upon completion.",
+            )
+
+        # Extension 02: Prompt Injection & Metadata Firewall (Text + Filename + EXIF)
+        fw_result = inspect_grievance_submission(
+            title=payload.title,
+            description=payload.description,
+            ward=payload.ward,
+            location_text=payload.location_text,
+            attachment_filename=payload.before_photo_filename or "",
+            attachment_image=uploaded_img,
+        )
+        sanitized_title = fw_result["sanitized_title"]
+        sanitized_desc = fw_result["sanitized_description"]
+        all_quarantined = [f["raw_snippet"] for f in fw_result["quarantined_findings"]]
 
         # Generate deterministic sequential ID
         count = conn.execute("SELECT COUNT(*) FROM grievances").fetchone()[0]
@@ -580,25 +700,116 @@ def create_grievance(payload: GrievanceCreate):
         req_fields = cat_rule.get("required_fields", [])
         missing_fields = [f for f in req_fields if not payload.extra_fields.get(f)]
 
-        # Extension 06: Burst Duplicate Detection (same geo_grid & category within 48 hours)
-        cutoff = sim_now - timedelta(hours=48)
-        burst_parent = conn.execute(
-            """
-            SELECT id, created_at FROM grievances
-            WHERE geo_grid = ? AND category = ? AND status NOT IN ('Closed', 'Duplicate')
-            AND parent_incident_id IS NULL
-            ORDER BY created_at ASC LIMIT 1
-            """,
-            (payload.geo_grid, payload.category),
-        ).fetchone()
+        # Autonomous AI/Backend 48-Hour Clustering & Auto-Merge into ONE Master Ticket
+        cluster_meta = assign_48h_cluster(
+            conn=conn,
+            ticket_id=new_id,
+            title=sanitized_title,
+            description=sanitized_desc,
+            ward=payload.ward,
+            category=payload.category,
+            sim_now=sim_now,
+            location_text=payload.location_text,
+        )
+        reporter_id_val = (payload.reporter_id or payload.citizen_phone or "").strip()
+
+        # If a matching open master ticket exists within 48h, MERGE directly into it!
+        if not cluster_meta["is_cluster_lead"]:
+            master_row = conn.execute(
+                """
+                SELECT * FROM grievances
+                WHERE cluster_id = ? AND status NOT IN ('Closed', 'Duplicate')
+                ORDER BY is_cluster_lead DESC, created_at ASC LIMIT 1
+                """,
+                (cluster_meta["cluster_id"],),
+            ).fetchone()
+            if master_row:
+                master_id = master_row["id"]
+                existing_reporters = json.loads(master_row["reporters_json"] or "[]")
+                if not existing_reporters:
+                    existing_reporters.append({
+                        "reporter_id": master_row["reporter_id"] or master_row["citizen_phone"],
+                        "submitted_at": master_row["created_at"],
+                        "note": "Initial report",
+                    })
+                existing_reporters.append({
+                    "reporter_id": reporter_id_val,
+                    "submitted_at": iso_str(sim_now),
+                    "note": sanitized_title[:120],
+                })
+                new_report_count = max(int(master_row["report_count"] or 1) + 1, len(existing_reporters))
+                new_priority = max(int(master_row["priority_score"] or 1) + 1, new_report_count)
+
+                m_hist = json.loads(master_row["history_json"] or "[]")
+                m_hist.append({
+                    "timestamp": iso_str(sim_now),
+                    "event": f"Auto-merged corroborating citizen report into master ticket {master_id} (Total Combined Reports: {new_report_count}, Priority Score: {new_priority}).",
+                })
+
+                conn.execute(
+                    """
+                    UPDATE grievances
+                    SET report_count = ?, priority_score = ?, reporters_json = ?, history_json = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        new_report_count,
+                        new_priority,
+                        json.dumps(existing_reporters),
+                        json.dumps(m_hist),
+                        master_id,
+                    ),
+                )
+
+                if fw_result["has_injection"]:
+                    add_audit_log(
+                        conn,
+                        "SECURITY_GUARD",
+                        "PROMPT_INJECTION_QUARANTINED",
+                        fw_result["detection_reason"],
+                        grievance_id=master_id,
+                        details={
+                            "quarantined_preview": fw_result["quarantined_preview"],
+                            "detection_reason": fw_result["detection_reason"],
+                            "source_vectors": sorted({f["vector"] for f in fw_result["quarantined_findings"]}),
+                            "findings": fw_result["quarantined_findings"],
+                            "sanitized_action": fw_result["sanitized_action"],
+                        },
+                    )
+
+                add_audit_log(
+                    conn,
+                    "AI_MERGE_ENGINE",
+                    "DUPLICATE_MERGED_INTO_MASTER",
+                    f"Merged duplicate complaint into master ticket {master_id} (Total Combined Reports: {new_report_count}).",
+                    grievance_id=master_id,
+                    details={
+                        "caseId": master_id,
+                        "totalCombinedReports": new_report_count,
+                        "priorityScore": new_priority,
+                        "similarity_score": cluster_meta["similarity_score"],
+                        "model_version": CLUSTER_MODEL_VERSION,
+                        "timestamp": iso_str(sim_now),
+                    },
+                )
+
+                conn.commit()
+                updated_master = conn.execute("SELECT * FROM grievances WHERE id = ?", (master_id,)).fetchone()
+                res = serialize_grievance(conn, updated_master, authorized=False)
+                res["idempotent_replay"] = False
+                res["merged_into_master"] = True
+                res["master_case_id"] = master_id
+                res["total_combined_reports"] = new_report_count
+                res["quarantined_directives"] = all_quarantined
+                res["merge_message"] = (
+                    f"Similar active grievance already registered under Case #{master_id}. "
+                    f"Your report has been combined with it (Total Reports: {new_report_count}) so the "
+                    f"Field Officer resolves it as one high-priority case—you will receive live updates & Proof Receipt automatically."
+                )
+                return res
 
         parent_incident_id = None
         status = "Open"
-        if burst_parent:
-            parent_dt = parse_iso(burst_parent["created_at"])
-            if abs((sim_now - parent_dt).total_seconds()) <= 48 * 3600:
-                parent_incident_id = burst_parent["id"]
-                status = "Duplicate"
 
         sla_days = int(cat_rule["sla_days"])
         deadline_at = sim_now + timedelta(days=sla_days)
@@ -615,11 +826,11 @@ def create_grievance(payload: GrievanceCreate):
                     "event": f"Security Guard stripped {len(all_quarantined)} adversarial directive(s); civic issue retained.",
                 }
             )
-        if parent_incident_id:
+        if not cluster_meta["is_cluster_lead"]:
             history.append(
                 {
                     "timestamp": iso_str(sim_now),
-                    "event": f"Linked as Burst Duplicate of {parent_incident_id} (within 48h window).",
+                    "event": f"AI silently grouped under 48h cluster {cluster_meta['cluster_id']} ({int(cluster_meta['cluster_confidence'] * 100)}% match) — independent ticket preserved.",
                 }
             )
 
@@ -629,18 +840,29 @@ def create_grievance(payload: GrievanceCreate):
         lat_val = payload.latitude if payload.latitude is not None else d_lat
         lng_val = payload.longitude if payload.longitude is not None else d_lng
 
+        # Save uploaded Before / Problem Photo to backend/uploads/ if base64 provided
+        before_url = payload.before_photo_url
+        if uploaded_img is not None:
+            uploads_dir = os.path.join(os.path.dirname(__file__), "uploads")
+            os.makedirs(uploads_dir, exist_ok=True)
+            img_rgb = uploaded_img.convert("RGB")
+            fname = f"{new_id}_before.jpg"
+            img_rgb.save(os.path.join(uploads_dir, fname), format="JPEG", quality=88)
+            before_url = f"/uploads/{fname}"
+
         conn.execute(
             """
             INSERT INTO grievances (
                 id, idempotency_key, title, description, sanitized_description,
-                category, department, ward, geo_grid, location_text, latitude, longitude,
+                category, department, ward, geo_grid, location_text, latitude, longitude, before_photo_url,
                 extra_fields_json, missing_required_fields_json,
                 citizen_name, citizen_phone, citizen_aadhaar, citizen_address,
                 status, escalation_level, assigned_officer, policy_version_applied,
                 sla_days, created_at, deadline_at, closed_at, reopened_count,
                 parent_incident_id, is_silent_citizen_flagged, reminder_sent_at,
-                evidence_status, evidence_assessment_json, clock_triggers_applied_json, history_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                evidence_status, evidence_assessment_json, clock_triggers_applied_json, history_json,
+                reporter_id, cluster_id, cluster_confidence, is_cluster_lead
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 new_id,
@@ -655,6 +877,7 @@ def create_grievance(payload: GrievanceCreate):
                 payload.location_text,
                 lat_val,
                 lng_val,
+                before_url,
                 json.dumps(payload.extra_fields),
                 json.dumps(missing_fields),
                 payload.citizen_name,
@@ -677,6 +900,10 @@ def create_grievance(payload: GrievanceCreate):
                 json.dumps({}),
                 json.dumps([]),
                 json.dumps(history),
+                reporter_id_val,
+                cluster_meta["cluster_id"],
+                cluster_meta["cluster_confidence"],
+                cluster_meta["is_cluster_lead"],
             ),
         )
 
@@ -699,14 +926,20 @@ def create_grievance(payload: GrievanceCreate):
                 ],
             )
 
-        if all_quarantined:
+        if fw_result["has_injection"]:
             add_audit_log(
                 conn,
                 "SECURITY_GUARD",
-                "PROMPT_INJECTION_BLOCKED",
-                f"Blocked {len(all_quarantined)} adversarial directive(s) on {new_id}; genuine civic issue preserved.",
+                "PROMPT_INJECTION_QUARANTINED",
+                fw_result["detection_reason"],
                 grievance_id=new_id,
-                details={"quarantined_directives": all_quarantined, "sanitized_description": sanitized_desc},
+                details={
+                    "quarantined_preview": fw_result["quarantined_preview"],
+                    "detection_reason": fw_result["detection_reason"],
+                    "source_vectors": sorted({f["vector"] for f in fw_result["quarantined_findings"]}),
+                    "findings": fw_result["quarantined_findings"],
+                    "sanitized_action": fw_result["sanitized_action"],
+                },
             )
         else:
             add_audit_log(
@@ -715,8 +948,25 @@ def create_grievance(payload: GrievanceCreate):
                 "INTAKE",
                 f"Filed {new_id} ({payload.category}) -> {cat_rule['department']} under Policy {policy['version']}.",
                 grievance_id=new_id,
-                details={"policy_version": policy["version"], "parent_incident_id": parent_incident_id},
+                details={"policy_version": policy["version"], "cluster_id": cluster_meta["cluster_id"]},
             )
+
+        # Immutable AI_CLUSTER_ENGINE audit record (zero raw citizen PII)
+        add_audit_log(
+            conn,
+            "AI_CLUSTER_ENGINE",
+            "AI_48H_CLUSTER_ASSIGNED",
+            f"Ticket {new_id} assigned to {cluster_meta['cluster_id']} (similarity: {cluster_meta['similarity_score']}, model: {CLUSTER_MODEL_VERSION}).",
+            grievance_id=new_id,
+            details={
+                "ticket_id": new_id,
+                "cluster_id": cluster_meta["cluster_id"],
+                "similarity_score": cluster_meta["similarity_score"],
+                "is_cluster_lead": bool(cluster_meta["is_cluster_lead"]),
+                "model_version": CLUSTER_MODEL_VERSION,
+                "timestamp": iso_str(sim_now),
+            },
+        )
 
         conn.commit()
         created = conn.execute("SELECT * FROM grievances WHERE id = ?", (new_id,)).fetchone()
@@ -724,6 +974,186 @@ def create_grievance(payload: GrievanceCreate):
         res["idempotent_replay"] = False
         res["quarantined_directives"] = all_quarantined
         return res
+    finally:
+        conn.close()
+
+
+@app.post("/api/grievances/{grievance_id}/link-cluster")
+def link_draft_to_cluster(grievance_id: str, payload: ClusterLinkRequest):
+    """Proactive Draft-to-Cluster Linking: attach corroborating report to active primary cluster."""
+    conn = get_conn()
+    try:
+        primary = conn.execute("SELECT * FROM grievances WHERE id = ?", (grievance_id,)).fetchone()
+        if not primary:
+            raise HTTPException(status_code=404, detail=f"Primary cluster {grievance_id} not found")
+
+        # Idempotent replay guard
+        if payload.idempotency_key:
+            existing = conn.execute(
+                "SELECT * FROM grievances WHERE idempotency_key = ?",
+                (payload.idempotency_key,),
+            ).fetchone()
+            if existing:
+                total_linked = conn.execute(
+                    "SELECT COUNT(*) FROM grievances WHERE parent_incident_id = ?",
+                    (grievance_id,),
+                ).fetchone()[0]
+                return {
+                    "primary_case_id": grievance_id,
+                    "linked_report_id": existing["id"],
+                    "total_linked_count": total_linked,
+                    "idempotent_replay": True,
+                    "message": f"Already linked to Active Cluster {grievance_id}.",
+                }
+
+        sim_now, _ = get_simulated_now(conn)
+        policy = get_active_policy(conn)
+
+        uploaded_img = None
+        if payload.before_photo_base64:
+            uploaded_img = decode_base64_image(payload.before_photo_base64)
+
+        raw_title = (payload.title or "").strip() or f"Corroborating report for {grievance_id}"
+        raw_desc = (payload.description or "").strip() or f"Citizen corroborated active ward cluster {grievance_id} ({primary['title']})."
+        fw_result = inspect_grievance_submission(
+            title=raw_title,
+            description=raw_desc,
+            ward=payload.ward or primary["ward"],
+            location_text=payload.location_text or primary["location_text"],
+            attachment_filename=payload.before_photo_filename or "",
+            attachment_image=uploaded_img,
+        )
+
+        # Generate linked corroborating ID
+        count = conn.execute("SELECT COUNT(*) FROM grievances").fetchone()[0]
+        linked_id = f"NDD-LK-{101 + count:04d}"
+        while conn.execute("SELECT 1 FROM grievances WHERE id = ?", (linked_id,)).fetchone():
+            count += 1
+            linked_id = f"NDD-LK-{101 + count:04d}"
+
+        before_url = payload.before_photo_url or primary["before_photo_url"]
+        if uploaded_img is not None:
+            uploads_dir = os.path.join(os.path.dirname(__file__), "uploads")
+            os.makedirs(uploads_dir, exist_ok=True)
+            fname = f"{linked_id}_before.jpg"
+            uploaded_img.convert("RGB").save(os.path.join(uploads_dir, fname), format="JPEG", quality=88)
+            before_url = f"/uploads/{fname}"
+
+        idem_key = payload.idempotency_key or str(uuid.uuid4())
+        linked_history = [
+            {
+                "timestamp": iso_str(sim_now),
+                "event": f"Linked directly to active 48h cluster {grievance_id} via AI Cluster Guard (source: {payload.source}). Subscribed citizen to live SLA updates & Right to Dispute.",
+            }
+        ]
+
+        conn.execute(
+            """
+            INSERT INTO grievances (
+                id, idempotency_key, title, description, sanitized_description,
+                category, department, ward, geo_grid, location_text, latitude, longitude, before_photo_url,
+                extra_fields_json, missing_required_fields_json,
+                citizen_name, citizen_phone, citizen_aadhaar, citizen_address,
+                status, escalation_level, assigned_officer, policy_version_applied,
+                sla_days, created_at, deadline_at, closed_at, reopened_count,
+                parent_incident_id, is_silent_citizen_flagged, reminder_sent_at,
+                evidence_status, evidence_assessment_json, clock_triggers_applied_json, history_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                linked_id,
+                idem_key,
+                fw_result["sanitized_title"],
+                raw_desc,
+                fw_result["sanitized_description"],
+                primary["category"],
+                primary["department"],
+                primary["ward"],
+                primary["geo_grid"],
+                payload.location_text or primary["location_text"],
+                payload.latitude if payload.latitude is not None else primary["latitude"],
+                payload.longitude if payload.longitude is not None else primary["longitude"],
+                before_url,
+                json.dumps({"subscribed_cluster": grievance_id, "link_source": payload.source}),
+                json.dumps([]),
+                payload.citizen_name,
+                payload.citizen_phone,
+                payload.citizen_aadhaar,
+                payload.citizen_address,
+                "Duplicate",
+                primary["escalation_level"],
+                primary["assigned_officer"],
+                policy["version"],
+                primary["sla_days"],
+                iso_str(sim_now),
+                primary["deadline_at"],
+                None,
+                0,
+                grievance_id,
+                0,
+                None,
+                "None",
+                json.dumps({}),
+                json.dumps([]),
+                json.dumps(linked_history),
+            ),
+        )
+
+        # Update primary cluster history
+        p_hist = json.loads(primary["history_json"] or "[]")
+        p_hist.append({
+            "timestamp": iso_str(sim_now),
+            "event": f"Corroborating citizen report {linked_id} linked to cluster (subscribed to live SMS/Portal SLA updates).",
+        })
+        conn.execute(
+            "UPDATE grievances SET history_json = ? WHERE id = ?",
+            (json.dumps(p_hist), grievance_id),
+        )
+
+        if fw_result["has_injection"]:
+            add_audit_log(
+                conn,
+                "SECURITY_GUARD",
+                "PROMPT_INJECTION_QUARANTINED",
+                fw_result["detection_reason"],
+                grievance_id=linked_id,
+                details={
+                    "quarantined_preview": fw_result["quarantined_preview"],
+                    "detection_reason": fw_result["detection_reason"],
+                    "source_vectors": sorted({f["vector"] for f in fw_result["quarantined_findings"]}),
+                    "findings": fw_result["quarantined_findings"],
+                    "sanitized_action": fw_result["sanitized_action"],
+                },
+            )
+
+        # Immutable AI_CLUSTER_GUARD audit entry
+        add_audit_log(
+            conn,
+            "AI_CLUSTER_GUARD",
+            "DRAFT_LINKED_TO_CLUSTER",
+            f"Citizen draft linked to active 48h cluster {grievance_id} at intake—prevented duplicate ticket creation.",
+            grievance_id=grievance_id,
+            details={
+                "primary_case_id": grievance_id,
+                "linked_report_id": linked_id,
+                "source": payload.source,
+                "subscribed_sla_updates": True,
+                "right_to_dispute_enabled": True,
+            },
+        )
+
+        conn.commit()
+        total_linked = conn.execute(
+            "SELECT COUNT(*) FROM grievances WHERE parent_incident_id = ?",
+            (grievance_id,),
+        ).fetchone()[0]
+        return {
+            "primary_case_id": grievance_id,
+            "linked_report_id": linked_id,
+            "total_linked_count": total_linked,
+            "idempotent_replay": False,
+            "message": f"Linked to Active Cluster {grievance_id}! You will receive live SLA updates without creating municipal backlog.",
+        }
     finally:
         conn.close()
 
@@ -803,19 +1233,73 @@ def dispute_resolution(grievance_id: str, payload: DisputeRequest):
         conn.execute(
             """
             UPDATE grievances
-            SET status = 'Open', escalation_level = ?, assigned_officer = ?,
+            SET status = 'Disputed / Reopened', escalation_level = ?, assigned_officer = ?,
                 deadline_at = ?, reopened_count = ?, history_json = ?
             WHERE id = ?
             """,
             (next_level, next_officer, iso_str(new_deadline), reopened_count, json.dumps(history), grievance_id),
         )
+        # Ensure cluster lead also reopens once if a sibling ticket is disputed
+        cid = row["cluster_id"] if "cluster_id" in row.keys() else None
+        if cid:
+            conn.execute(
+                """
+                UPDATE grievances
+                SET status = 'Disputed / Reopened', escalation_level = ?, assigned_officer = ?,
+                    deadline_at = ?, reopened_count = reopened_count + 1
+                WHERE cluster_id = ? AND id != ? AND is_cluster_lead = 1
+                """,
+                (next_level, next_officer, iso_str(new_deadline), cid, grievance_id),
+            )
         add_audit_log(
             conn,
             "CITIZEN",
-            "DISPUTE_REOPENED",
-            f"{grievance_id} reopened by citizen dispute; escalated to {next_level}.",
+            "CITIZEN_DISPUTE_REOPENED",
+            f"{grievance_id} disputed & reopened by citizen ('{payload.reason}'); escalated {curr_level} -> {next_level}.",
             grievance_id=grievance_id,
-            details={"reason": payload.reason, "new_level": next_level, "new_deadline": iso_str(new_deadline)},
+            details={"reason": payload.reason, "previous_level": curr_level, "new_level": next_level, "new_deadline": iso_str(new_deadline)},
+        )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM grievances WHERE id = ?", (grievance_id,)).fetchone()
+        return serialize_grievance(conn, updated, authorized=False)
+    finally:
+        conn.close()
+
+
+@app.post("/api/grievances/{grievance_id}/confirm-satisfied")
+def confirm_citizen_satisfaction(grievance_id: str, payload: SatisfactionRequest):
+    """Citizen confirms satisfaction on a Civic Proof Receipt and records 1-5 star rating."""
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM grievances WHERE id = ?", (grievance_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Grievance not found")
+        if row["status"] != "Closed":
+            raise HTTPException(status_code=400, detail="Only Closed receipts can be confirmed.")
+
+        sim_now, _ = get_simulated_now(conn)
+        extra = json.loads(row["extra_fields_json"] or "{}")
+        extra["citizen_confirmed"] = True
+        extra["citizen_rating"] = int(payload.rating)
+        extra["citizen_feedback_note"] = (payload.note or "").strip()
+        extra["citizen_confirmed_at"] = iso_str(sim_now)
+
+        history = json.loads(row["history_json"] or "[]")
+        history.append({
+            "timestamp": iso_str(sim_now),
+            "event": f"CITIZEN CONFIRMED RECEIPT RCPT-{grievance_id} ({payload.rating}/5 stars).",
+        })
+        conn.execute(
+            "UPDATE grievances SET extra_fields_json = ?, history_json = ? WHERE id = ?",
+            (json.dumps(extra), json.dumps(history), grievance_id),
+        )
+        add_audit_log(
+            conn,
+            "CITIZEN",
+            "CITIZEN_RECEIPT_CONFIRMED",
+            f"Citizen confirmed satisfaction for RCPT-{grievance_id} with {payload.rating}/5 stars.",
+            grievance_id=grievance_id,
+            details={"rating": payload.rating, "receipt_id": f"RCPT-{grievance_id}", "note": payload.note or ""},
         )
         conn.commit()
         updated = conn.execute("SELECT * FROM grievances WHERE id = ?", (grievance_id,)).fetchone()
@@ -862,8 +1346,37 @@ def send_silent_citizen_reminder(grievance_id: str):
         conn.close()
 
 
+@app.post("/api/evidence/log-reuse-blocked")
+def log_evidence_reuse_blocked(payload: ReuseBlockedRequest):
+    """Log cross-ticket perceptual hash reuse attempt into immutable Audit & Security Log."""
+    conn = get_conn()
+    try:
+        add_audit_log(
+            conn,
+            "SECURITY_GUARD",
+            "EVIDENCE_REUSE_BLOCKED",
+            f"Cross-Ticket Photo Reuse Blocked on {payload.grievance_id}: matched Case #{payload.matched_case_id} (Hamming distance {payload.hamming_distance}).",
+            grievance_id=payload.grievance_id,
+            details={
+                "grievance_id": payload.grievance_id,
+                "matched_case_id": payload.matched_case_id,
+                "dhash": payload.dhash,
+                "hamming_distance": payload.hamming_distance,
+            },
+        )
+        conn.commit()
+        return {"logged": True}
+    finally:
+        conn.close()
+
+
 @app.post("/api/grievances/{grievance_id}/close")
-def close_grievance(grievance_id: str):
+def close_grievance(
+    grievance_id: str,
+    payload: Optional[CloseGrievanceRequest] = None,
+    authorization: Optional[str] = Header(None),
+):
+    require_roles(authorization, {"officer", "admin"})
     conn = get_conn()
     try:
         row = conn.execute("SELECT * FROM grievances WHERE id = ?", (grievance_id,)).fetchone()
@@ -889,14 +1402,23 @@ def close_grievance(grievance_id: str):
             )
 
         sim_now, _ = get_simulated_now(conn)
+        extra = json.loads(row["extra_fields_json"] or "{}")
+        if payload:
+            if payload.work_progress_summary:
+                extra["work_progress_summary"] = payload.work_progress_summary.strip()
+            if payload.visual_delta_pct is not None:
+                extra["visual_delta_pct"] = int(payload.visual_delta_pct)
+            if payload.gps_offset_meters is not None:
+                extra["gps_offset_meters"] = int(payload.gps_offset_meters)
         history = json.loads(row["history_json"] or "[]")
         history.append({
             "timestamp": iso_str(sim_now),
-            "event": "Grievance verified and marked Closed by Officer.",
+            "event": f"Grievance verified and marked Closed by Officer."
+            + (f" Summary: {payload.work_progress_summary.strip()}" if payload and payload.work_progress_summary else ""),
         })
         conn.execute(
-            "UPDATE grievances SET status = 'Closed', closed_at = ?, history_json = ? WHERE id = ?",
-            (iso_str(sim_now), json.dumps(history), grievance_id),
+            "UPDATE grievances SET status = 'Closed', closed_at = ?, extra_fields_json = ?, history_json = ? WHERE id = ?",
+            (iso_str(sim_now), json.dumps(extra), json.dumps(history), grievance_id),
         )
         add_audit_log(
             conn,
@@ -905,6 +1427,32 @@ def close_grievance(grievance_id: str):
             f"Grievance {grievance_id} closed after verification.",
             grievance_id=grievance_id,
         )
+
+        # Propagate resolution & individual Proof Receipts to all corroborating tickets in cluster_id
+        cid = row["cluster_id"] if "cluster_id" in row.keys() else None
+        if cid:
+            siblings = conn.execute(
+                "SELECT id, history_json FROM grievances WHERE cluster_id = ? AND id != ? AND status != 'Closed'",
+                (cid, grievance_id),
+            ).fetchall()
+            for sib in siblings:
+                shist = json.loads(sib["history_json"] or "[]")
+                shist.append({
+                    "timestamp": iso_str(sim_now),
+                    "event": f"Cluster {cid} resolved & verified — individual Civic Proof Receipt RCPT-{sib['id']} issued.",
+                })
+                conn.execute(
+                    "UPDATE grievances SET status = 'Closed', closed_at = ?, evidence_status = 'Verified', history_json = ? WHERE id = ?",
+                    (iso_str(sim_now), json.dumps(shist), sib["id"]),
+                )
+                add_audit_log(
+                    conn,
+                    "AI_CLUSTER_ENGINE",
+                    "CLUSTER_RESOLUTION_PROPAGATED",
+                    f"Resolution propagated to corroborating ticket {sib['id']} in {cid}.",
+                    grievance_id=sib["id"],
+                    details={"cluster_id": cid, "ticket_id": sib["id"], "model_version": CLUSTER_MODEL_VERSION},
+                )
         conn.commit()
         updated = conn.execute("SELECT * FROM grievances WHERE id = ?", (grievance_id,)).fetchone()
         return serialize_grievance(conn, updated, authorized=False)
@@ -921,27 +1469,61 @@ def get_sample_image(filename: str):
     return FileResponse(path, media_type="image/jpeg")
 
 
+@app.get("/uploads/{filename}")
+def get_uploaded_image(filename: str):
+    safe_name = os.path.basename(filename)
+    uploads_dir = os.path.join(os.path.dirname(__file__), "uploads")
+    path = os.path.join(uploads_dir, safe_name)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="Uploaded image not found")
+    return FileResponse(path, media_type="image/jpeg")
+
+
+def _load_citizen_before_image(before_url: Optional[str]) -> Optional[Image.Image]:
+    if not before_url:
+        return None
+    if before_url.startswith("/api/sample-images/"):
+        fname = os.path.basename(before_url)
+        p = os.path.join(SAMPLE_DIR, fname)
+        if os.path.isfile(p):
+            return Image.open(p)
+    if before_url.startswith("/uploads/"):
+        fname = os.path.basename(before_url)
+        p = os.path.join(os.path.dirname(__file__), "uploads", fname)
+        if os.path.isfile(p):
+            return Image.open(p)
+    return None
+
+
 @app.post("/api/grievances/{grievance_id}/evidence")
-def submit_evidence(grievance_id: str, payload: EvidenceSubmitRequest):
-    """Extension 04: Run Pillow forensics & return 3-section Evidence Assessment Card."""
+def submit_evidence(
+    grievance_id: str,
+    payload: EvidenceSubmitRequest,
+    authorization: Optional[str] = Header(None),
+):
+    """Extension 04: Compare Citizen's Before photo against Officer's After photo."""
+    require_roles(authorization, {"officer", "admin"})
     conn = get_conn()
     try:
         row = conn.execute("SELECT * FROM grievances WHERE id = ?", (grievance_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Grievance not found")
 
-        before_img: Optional[Image.Image] = None
+        # Always prefer citizen's stored Before / Problem photo
+        before_img: Optional[Image.Image] = _load_citizen_before_image(row["before_photo_url"])
         after_img: Optional[Image.Image] = None
 
         if payload.sample_pair == "pair1_plausible":
-            before_img = Image.open(os.path.join(SAMPLE_DIR, "pair1_before_pothole.jpg"))
+            if before_img is None:
+                before_img = Image.open(os.path.join(SAMPLE_DIR, "pair1_before_pothole.jpg"))
             after_img = Image.open(os.path.join(SAMPLE_DIR, "pair1_after_fixed.jpg"))
         elif payload.sample_pair == "pair2_suspicious":
-            before_img = Image.open(os.path.join(SAMPLE_DIR, "pair1_before_pothole.jpg"))
+            if before_img is None:
+                before_img = Image.open(os.path.join(SAMPLE_DIR, "pair1_before_pothole.jpg"))
             after_img = Image.open(os.path.join(SAMPLE_DIR, "pair2_after_reused_cropped.jpg"))
         elif payload.after_image_base64:
             after_img = decode_base64_image(payload.after_image_base64)
-            if payload.before_image_base64:
+            if before_img is None and payload.before_image_base64:
                 before_img = decode_base64_image(payload.before_image_base64)
         else:
             raise HTTPException(status_code=400, detail="Provide either sample_pair or after_image_base64.")
@@ -1008,8 +1590,9 @@ def submit_evidence(grievance_id: str, payload: EvidenceSubmitRequest):
 
 
 @app.post("/api/grievances/{grievance_id}/evidence/signoff")
-def signoff_evidence(grievance_id: str):
+def signoff_evidence(grievance_id: str, authorization: Optional[str] = Header(None)):
     """Officer human-in-the-loop sign-off on evidence."""
+    require_roles(authorization, {"officer", "admin"})
     conn = get_conn()
     try:
         row = conn.execute("SELECT * FROM grievances WHERE id = ?", (grievance_id,)).fetchone()
@@ -1044,7 +1627,12 @@ def signoff_evidence(grievance_id: str):
 # Extension 03: Department Tasks, Dependencies & Anti-Loop Breaker
 # ---------------------------------------------------------------------------
 @app.post("/api/tasks/{task_id}/status")
-def update_task_status(task_id: str, payload: TaskStatusUpdate):
+def update_task_status(
+    task_id: str,
+    payload: TaskStatusUpdate,
+    authorization: Optional[str] = Header(None),
+):
+    require_roles(authorization, {"officer", "admin"})
     conn = get_conn()
     try:
         task = conn.execute("SELECT * FROM department_tasks WHERE id = ?", (task_id,)).fetchone()
@@ -1111,7 +1699,12 @@ def update_task_status(task_id: str, payload: TaskStatusUpdate):
 
 
 @app.post("/api/tasks/{task_id}/transfer")
-def transfer_task(task_id: str, payload: TaskTransferRequest):
+def transfer_task(
+    task_id: str,
+    payload: TaskTransferRequest,
+    authorization: Optional[str] = Header(None),
+):
+    require_roles(authorization, {"officer", "admin"})
     conn = get_conn()
     try:
         task = conn.execute("SELECT * FROM department_tasks WHERE id = ?", (task_id,)).fetchone()
@@ -1225,7 +1818,11 @@ def list_policies():
 
 
 @app.post("/api/policies/apply")
-def apply_policy(payload: PolicyApplyRequest):
+def apply_policy(
+    payload: PolicyApplyRequest,
+    authorization: Optional[str] = Header(None),
+):
+    require_roles(authorization, {"admin"})
     conn = get_conn()
     try:
         sim_now, _ = get_simulated_now(conn)
@@ -1376,7 +1973,11 @@ def apply_policy(payload: PolicyApplyRequest):
 # Extension 07: Simulated Governance Clock & SLA Escalation Ladder
 # ---------------------------------------------------------------------------
 @app.post("/api/clock/advance")
-def advance_clock(payload: ClockAdvanceRequest):
+def advance_clock(
+    payload: ClockAdvanceRequest,
+    authorization: Optional[str] = Header(None),
+):
+    require_roles(authorization, {"admin"})
     conn = get_conn()
     try:
         _, curr_offset = get_simulated_now(conn)
@@ -1460,7 +2061,8 @@ def advance_clock(payload: ClockAdvanceRequest):
 
 
 @app.post("/api/clock/reset")
-def reset_clock():
+def reset_clock(authorization: Optional[str] = Header(None)):
+    require_roles(authorization, {"admin"})
     conn = get_conn()
     try:
         conn.execute(
@@ -1606,7 +2208,12 @@ def get_audit_logs():
 
 
 @app.get("/api/export/excel")
-def export_excel(authorized: bool = Query(False)):
+def export_excel(
+    authorized: bool = Query(False),
+    token: Optional[str] = Query(None),
+    authorization: Optional[str] = Header(None),
+):
+    require_roles(authorization, {"admin"}, token_query=token)
     conn = get_conn()
     try:
         xlsx_bytes = build_audit_workbook(conn, mask_pii=not authorized)
@@ -1622,7 +2229,8 @@ def export_excel(authorized: bool = Query(False)):
 
 
 @app.post("/api/demo/reset")
-def reset_demo():
+def reset_demo(authorization: Optional[str] = Header(None)):
+    require_roles(authorization, {"admin"})
     conn = get_conn()
     try:
         conn.executescript(

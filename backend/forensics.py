@@ -110,13 +110,31 @@ def decode_base64_image(data_url_or_b64: str) -> Image.Image:
 
 def ensure_sample_images() -> Dict[str, str]:
     """
-    Generate realistic deterministic sample test image pairs in sample_images/
-    and return their dHashes for seeding prior-case hash comparison.
+    Preserve realistic civic photographs in sample_images/ and return their dHashes
+    for prior-case anti-spoofing hash comparison.
     """
     os.makedirs(SAMPLE_DIR, exist_ok=True)
     hashes: Dict[str, str] = {}
 
-    # 1. Prior closed case image (NDD-2026-0089) — used to test reuse detection
+    file_keys = {
+        "prior_case_0089": "prior_case_0089.jpg",
+        "pair1_before": "pair1_before_pothole.jpg",
+        "pair1_after": "pair1_after_fixed.jpg",
+        "pair2_suspicious": "pair2_after_reused_cropped.jpg",
+        "pair3_water_before": "pair3_before_water_pipe.jpg",
+        "streetlight_before": "streetlight_before.jpg",
+        "streetlight_after": "streetlight_after.jpg",
+    }
+    for key, fname in file_keys.items():
+        path = os.path.join(SAMPLE_DIR, fname)
+        if os.path.isfile(path):
+            with Image.open(path) as im:
+                hashes[key] = compute_dhash(im)
+
+    if len(hashes) >= 4:
+        return hashes
+
+    # Minimal fallback if real assets are ever missing
     prior_path = os.path.join(SAMPLE_DIR, "prior_case_0089.jpg")
     img_prior = Image.new("RGB", (480, 360), (92, 95, 102))
     draw = ImageDraw.Draw(img_prior)
@@ -160,6 +178,20 @@ def ensure_sample_images() -> Dict[str, str]:
     cropped = img_prior.crop((12, 8, 468, 332)).resize((480, 330), Image.Resampling.LANCZOS)
     cropped.save(p2_suspicious_path, format="JPEG", quality=88)
     hashes["pair2_suspicious"] = compute_dhash(cropped)
+
+    # 5. Sample Before — Burst Water Pipe (for Citizen 1-Click Sample Selector)
+    p3_pipe_path = os.path.join(SAMPLE_DIR, "pair3_before_water_pipe.jpg")
+    img_p3 = Image.new("RGB", (480, 360), (88, 102, 118))
+    d3 = ImageDraw.Draw(img_p3)
+    d3.rectangle([0, 210, 480, 360], fill=(45, 98, 148))
+    d3.rectangle([160, 150, 320, 200], fill=(120, 128, 136), outline=(70, 78, 86), width=3)
+    d3.ellipse([215, 165, 265, 225], fill=(14, 116, 144), outline=(186, 230, 253), width=3)
+    d3.text((18, 18), "BEFORE: BURST WATER PIPE LEAK", fill=(219, 234, 254))
+    exif_p3 = img_p3.getexif()
+    exif_p3[0x0132] = "2026:12:28 09:40:00"
+    exif_p3[0x010E] = "GPS: 19.1815N, 77.3322E"
+    img_p3.save(p3_pipe_path, format="JPEG", quality=92, exif=exif_p3)
+    hashes["pair3_water_before"] = compute_dhash(img_p3)
 
     return hashes
 
