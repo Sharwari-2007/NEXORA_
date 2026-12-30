@@ -1,0 +1,52 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    background-color: #F4F6F9;
+    color: #1A202C;
+    font-family: 'Inter', 'Noto Sans Devanagari', system-ui, sans-serif;
+  }
+}
+
+.gov-card {
+  background-color: #FFFFFF;
+  border: 1px solid #CBD5E1;
+  border-radius: 2px;
+  box-shadow: 0 1px 2px rgba(11, 44, 95, 0.04);
+}
+
+.gov-panel-accent {
+  border-top: 3px solid #D96B27;
+}
+
+.gov-stamp {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 2px;
+  border-width: 1px;
+  padding: 1px 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  font-variant-numeric: tabular-nums;
+}
+
+.gov-btn-primary {
+  background-color: #0B2C5F;
+  color: #FFFFFF;
+  border-radius: 2px;
+  padding: 0.5rem 1rem;
+  font-weight: 600;
+  font-size: 0.875rem;
+}
+.gov-btn-primary:hover:not(:disabled) {
+  background-color: #071E42;
+}
+.gov-btn-primary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
