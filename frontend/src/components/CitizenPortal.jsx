@@ -2,24 +2,66 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { get, set, del } from 'idb-keyval';
 import {
   AlertTriangle,
+  Camera,
   CheckCircle2,
   FilePlus2,
   History,
+  Link2,
   Mic,
   MicOff,
   RotateCcw,
   Search,
   ShieldAlert,
+  Trash2,
   Volume2,
   WifiOff,
+  Zap,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, API_BASE } from '../api';
 import { TEXT, trCat, trDept, trField, trLevel, trStatus, trWard } from '../i18n';
+import { t as tr, trGrievanceTitle, ui } from '../i18n/translations';
+import { maskAadhaarLocal, maskPhoneLocal } from './RegistrationForm';
 import { CitizenLocationMap } from './NandedMaps';
 import { buildStatusSpeech, buildVoiceConfirmation, getSpeechLang, speakText } from '../voice';
+import { findMatchingCluster } from '../utils/clusterMatcher';
+import { forwardGeocodeNanded, reverseGeocodeNanded } from '../utils/nandedGeocoder';
+import { validateRealImageFile } from '../utils/imageValidator';
+import CivicProofReceiptCard from './CivicProofReceiptCard';
 
 const DRAFT_KEY = 'nivaaran_citizen_draft';
+const DRAFT_LS_KEY = 'nivaaran_citizen_offline_draft_v1';
+const LEGACY_DRAFT_LS_KEY = 'nivaaran_citizen_draft_ls';
 const QUEUE_KEY = 'nivaaran_offline_queue';
+
+function readDraftFromStorage() {
+  try {
+    const raw =
+      localStorage.getItem(DRAFT_LS_KEY) || localStorage.getItem(LEGACY_DRAFT_LS_KEY);
+    if (raw) return JSON.parse(raw);
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function persistDraftBoth(draftObj) {
+  set(DRAFT_KEY, draftObj);
+  try {
+    localStorage.setItem(DRAFT_LS_KEY, JSON.stringify(draftObj));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function clearDraftBoth() {
+  del(DRAFT_KEY);
+  try {
+    localStorage.removeItem(DRAFT_LS_KEY);
+    localStorage.removeItem(LEGACY_DRAFT_LS_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 const INITIAL_FORM = {
   title: '',
@@ -30,6 +72,10 @@ const INITIAL_FORM = {
   location_text: '',
   latitude: 19.1663,
   longitude: 77.3104,
+  before_photo_url: '',
+  before_photo_base64: '',
+  before_photo_filename: '',
+  before_photo_meta: '',
   citizen_name: '',
   citizen_phone: '',
   citizen_aadhaar: '',
@@ -57,6 +103,7 @@ const WARD_COORDS = {
 export default function CitizenPortal({
   lang,
   userSession,
+  onEditProfile,
   grievances,
   systemState,
   effectiveOnline,
@@ -65,6 +112,14 @@ export default function CitizenPortal({
   onRefresh,
   notify,
 }) {
+  const citizenProfile = userSession?.profile || {
+    name: 'Verified Citizen',
+    mobile: userSession?.identifier || '9823456710',
+    aadhaar: '4512-8890-4821',
+    address: 'Ward 12, Nanded',
+    district: 'Nanded',
+    state: 'Maharashtra',
+  };
   const t = TEXT[lang].citizen;
   const formRef = useRef(null);
   const [form, setForm] = useState(INITIAL_FORM);
@@ -75,10 +130,23 @@ export default function CitizenPortal({
   const [expandedId, setExpandedId] = useState(null);
   const [disputeReason, setDisputeReason] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
+  const [sampleAutoFilled, setSampleAutoFilled] = useState(false);
   const [listening, setListening] = useState(false);
   const [voiceTranscript, setVoiceTranscript] = useState('');
   const [voiceSupported, setVoiceSupported] = useState(true);
   const recognitionRef = useRef(null);
+  const [matchedCluster, setMatchedCluster] = useState(null);
+  const [savedDraftCluster, setSavedDraftCluster] = useState(null);
+  const [savedDraftObj, setSavedDraftObj] = useState(null);
+  const [dismissedClusterIds, setDismissedClusterIds] = useState([]);
+  const [linkingCluster, setLinkingCluster] = useState(false);
+  const [mergedBanner, setMergedBanner] = useState(null);
+  const [photoError, setPhotoError] = useState(null);
+  const [mapZoom, setMapZoom] = useState(14);
+  const [detectedAddress, setDetectedAddress] = useState('');
+  const [mapQuery, setMapQuery] = useState('');
+  const [geoStatus, setGeoStatus] = useState('idle'); // 'idle' | 'searching' | 'found' | 'not_found'
+  const skipNextForwardGeoRef = useRef(false);
 
   const activeRules = systemState?.active_policy?.rules || {};
   const currentCatRule = activeRules[form.category] || {
@@ -88,13 +156,62 @@ export default function CitizenPortal({
   };
 
   useEffect(() => {
+    const parsed = readDraftFromStorage();
+    if (parsed && (parsed.title || parsed.description || parsed.location_text || parsed.ward)) {
+      setHasSavedDraft(true);
+      setDraftSavedAt(parsed._savedAt || null);
+      setSavedDraftObj(parsed);
+      return;
+    }
     get(DRAFT_KEY).then((d) => {
-      if (d && (d.title || d.description || d.citizen_name)) {
+      if (d && (d.title || d.description || d.location_text || d.ward)) {
         setHasSavedDraft(true);
         setDraftSavedAt(d._savedAt || null);
+        setSavedDraftObj(d);
       }
     });
   }, []);
+
+  // Debounced (350ms) Proactive Draft-to-Cluster Detection Engine
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      const match = findMatchingCluster({
+        title: form.title,
+        description: form.description,
+        location_text: form.location_text,
+        ward: form.ward,
+        category: form.category,
+        grievances,
+      });
+      setMatchedCluster(match);
+      if (match?.primary?.id && (form.title || form.description || form.location_text)) {
+        const currentStored = readDraftFromStorage();
+        if (currentStored && currentStored.detectedClusterId !== match.primary.id) {
+          const updated = { ...currentStored, detectedClusterId: match.primary.id };
+          persistDraftBoth(updated);
+          setSavedDraftObj(updated);
+        }
+      }
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [form.title, form.description, form.location_text, form.ward, form.category, grievances]);
+
+  // Also scan saved offline draft for active cluster match
+  useEffect(() => {
+    if (!savedDraftObj) {
+      setSavedDraftCluster(null);
+      return;
+    }
+    const match = findMatchingCluster({
+      title: savedDraftObj.title,
+      description: savedDraftObj.description,
+      location_text: savedDraftObj.location_text,
+      ward: savedDraftObj.ward,
+      category: savedDraftObj.category,
+      grievances,
+    });
+    setSavedDraftCluster(match);
+  }, [savedDraftObj, grievances]);
 
   useEffect(() => {
     if (userSession?.channel === 'sms' && userSession?.identifier) {
@@ -104,10 +221,30 @@ export default function CitizenPortal({
     }
   }, [userSession]);
 
+  const myReporterId = (
+    userSession?.identifier ||
+    citizenProfile.mobile ||
+    '9822001110'
+  ).trim();
+  const isDemoCitizen =
+    myReporterId === '9822001110' ||
+    myReporterId === 'citizen@nivaaran.gov.in' ||
+    myReporterId === 'citizen';
+
+  const myGrievances = useMemo(() => {
+    if (isDemoCitizen) return grievances;
+    return grievances.filter(
+      (g) =>
+        (g.reporter_id && g.reporter_id === myReporterId) ||
+        g.citizen_phone === citizenProfile.mobile ||
+        g.reporters?.some((r) => r.reporter_id === myReporterId)
+    );
+  }, [grievances, myReporterId, isDemoCitizen, citizenProfile.mobile]);
+
   const filteredGrievances = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return grievances;
-    return grievances.filter(
+    if (!q) return myGrievances;
+    return myGrievances.filter(
       (g) =>
         g.id.toLowerCase().includes(q) ||
         g.title.toLowerCase().includes(q) ||
@@ -116,7 +253,7 @@ export default function CitizenPortal({
         g.ward.toLowerCase().includes(q) ||
         g.status.toLowerCase().includes(q)
     );
-  }, [grievances, searchQuery]);
+  }, [myGrievances, searchQuery]);
 
   const updateField = (field, value) => {
     setForm((prev) => {
@@ -129,22 +266,245 @@ export default function CitizenPortal({
         }
       }
       const savedAt = new Date().toLocaleTimeString();
-      set(DRAFT_KEY, { ...next, _savedAt: savedAt });
+      const draftObj = {
+        ...next,
+        detectedClusterId: matchedCluster?.primary?.id || null,
+        _savedAt: savedAt,
+      };
+      persistDraftBoth(draftObj);
+      setSavedDraftObj(draftObj);
       setDraftSavedAt(savedAt);
       setHasSavedDraft(true);
       return next;
     });
   };
 
-  const handleMapPick = (lat, lng) => {
+  const handleProblemPhotoFile = async (file) => {
+    if (!file) return;
+    try {
+      const validated = await validateRealImageFile(file);
+      setForm((prev) => {
+        const next = {
+          ...prev,
+          before_photo_base64: validated.dataUrl,
+          before_photo_url: '',
+          before_photo_filename: file.name,
+          before_photo_meta: `${file.name} (${validated.width}×${validated.height}, ${validated.sizeKb} KB · dHash:${validated.dhash.slice(0, 6)})`,
+        };
+        const savedAt = new Date().toLocaleTimeString();
+        persistDraftBoth({ ...next, _savedAt: savedAt });
+        setDraftSavedAt(savedAt);
+        setHasSavedDraft(true);
+        return next;
+      });
+      setSampleAutoFilled(false);
+      setPhotoError(null);
+    } catch (err) {
+      setPhotoError(err.message);
+      notify('error', err.message);
+    }
+  };
+
+  const SAMPLE_PRESETS = {
+    pothole: {
+      url: '/api/sample-images/pair1_before_pothole.jpg',
+      category: 'Pothole',
+      ward: 'Ward 12 - Vazirabad',
+      geo_grid: '19.16N-77.31E',
+      latitude: 19.1663,
+      longitude: 77.3104,
+      en: {
+        meta: 'Sample: Nanded Pothole Before',
+        title: 'Deep asphalt pothole damaging vehicles near Vazirabad Chowk',
+        location_text: 'Main Station Road, Near Vazirabad Bus Stop, Nanded',
+        description:
+          'Large 3-foot wide waterlogged pothole in the middle lane causing severe traffic congestion and two-wheeler accidents.',
+        nearest_landmark: 'Opposite Old Post Office, Vazirabad',
+      },
+      mr: {
+        meta: 'नमुना: नांदेड खड्डा (पूर्वीचा)',
+        title: 'वझीराबाद चौकाजवळ वाहनांचे नुकसान करणारा खोल डांबरी खड्डा',
+        location_text: 'मुख्य स्टेशन रोड, वझीराबाद बस स्टॉपजवळ, नांदेड',
+        description:
+          'मधल्या लेनमध्ये ३ फूट रुंद पाण्याने भरलेला खड्डा असून त्यामुळे वाहतूक कोंडी व दुचाकी अपघात होत आहेत.',
+        nearest_landmark: 'जुन्या पोस्ट ऑफिससमोर, वझीराबाद',
+      },
+      hi: {
+        meta: 'नमूना: नांदेड़ गड्ढा (पहले)',
+        title: 'वजीराबाद चौक के पास वाहनों को नुकसान पहुँचाने वाला गहरा गड्ढा',
+        location_text: 'मुख्य स्टेशन रोड, वजीराबाद बस स्टॉप के पास, नांदेड़',
+        description:
+          'बीच की लेन में 3 फुट चौड़ा जलभरा गड्ढा है जिससे भारी ट्रैफिक जाम और दोपहिया दुर्घटनाएं हो रही हैं।',
+        nearest_landmark: 'पुराने डाकघर के सामने, वजीराबाद',
+      },
+    },
+    pipe: {
+      url: '/api/sample-images/pair3_before_water_pipe.jpg',
+      category: 'Water Supply',
+      ward: 'Ward 8 - Taroda Naka',
+      geo_grid: '19.18N-77.33E',
+      latitude: 19.1815,
+      longitude: 77.3322,
+      en: {
+        meta: 'Sample: Burst Water Pipe Before',
+        title: 'Burst municipal water supply pipeline flooding Taroda Naka road',
+        location_text: 'Taroda Naka Junction, Corner Valve Line, Nanded',
+        description:
+          'Pressurized drinking water pipe joint ruptured since morning, wasting clean water and eroding the road edge.',
+        nearest_landmark: 'Beside Taroda Naka Water Tank Gate',
+      },
+      mr: {
+        meta: 'नमुना: फुटलेली पाईपलाईन (पूर्वीचा)',
+        title: 'तरोडा नाका रस्त्यावर पाणी साचवणारी फुटलेली महापालिका पाईपलाईन',
+        location_text: 'तरोडा नाका चौक, कोपरा व्हॉल्व्ह लाईन, नांदेड',
+        description:
+          'सकाळपासून पिण्याच्या पाण्याच्या पाईपचा सांधा फुटल्याने स्वच्छ पाणी वाया जात असून रस्त्याची कडा खचली आहे.',
+        nearest_landmark: 'तरोडा नाका पाण्याच्या टाकीच्या गेटजवळ',
+      },
+      hi: {
+        meta: 'नमूना: फटी पाइपलाइन (पहले)',
+        title: 'तरोडा नाका सड़क पर जलभराव करने वाली फटी जल आपूर्ति पाइपलाइन',
+        location_text: 'तरोडा नाका चौक, कॉर्नर वाल्व लाइन, नांदेड़',
+        description:
+          'सुबह से पेयजल पाइप का जोड़ फटने से साफ पानी बह रहा है और सड़क का किनारा कट गया है।',
+        nearest_landmark: 'तरोडा नाका पानी की टंकी के गेट के पास',
+      },
+    },
+  };
+
+  const handleSelectSampleBefore = (presetKey) => {
+    const preset = SAMPLE_PRESETS[presetKey];
+    if (!preset) return;
+    const loc = preset[lang] || preset.en;
+    const reqFields = (activeRules[preset.category]?.required_fields) || [];
     setForm((prev) => {
-      const next = { ...prev, latitude: lat, longitude: lng };
+      const nextExtra = { ...prev.extra_fields };
+      if (reqFields.includes('nearest_landmark') || preset.category === 'Pothole' || preset.category === 'Water Supply') {
+        nextExtra.nearest_landmark = loc.nearest_landmark;
+      }
+      const next = {
+        ...prev,
+        title: loc.title,
+        category: preset.category,
+        ward: preset.ward,
+        geo_grid: preset.geo_grid,
+        latitude: preset.latitude,
+        longitude: preset.longitude,
+        location_text: loc.location_text,
+        description: loc.description,
+        before_photo_url: preset.url,
+        before_photo_base64: '',
+        before_photo_meta: loc.meta,
+        extra_fields: nextExtra,
+      };
       const savedAt = new Date().toLocaleTimeString();
       set(DRAFT_KEY, { ...next, _savedAt: savedAt });
       setDraftSavedAt(savedAt);
       setHasSavedDraft(true);
       return next;
     });
+    setSampleAutoFilled(true);
+    setPhotoError(null);
+  };
+
+  const handleClearFormAll = async () => {
+    clearDraftBoth();
+    setForm(INITIAL_FORM);
+    setHasSavedDraft(false);
+    setDraftSavedAt(null);
+    setSavedDraftObj(null);
+    setSavedDraftCluster(null);
+    setSampleAutoFilled(false);
+  };
+
+  const handleRemoveBeforePhoto = () => {
+    setForm((prev) => {
+      const next = {
+        ...prev,
+        before_photo_url: '',
+        before_photo_base64: '',
+        before_photo_meta: '',
+      };
+      set(DRAFT_KEY, { ...next, _savedAt: new Date().toLocaleTimeString() });
+      return next;
+    });
+  };
+
+  const handleLocateStreet = async (overrideQuery) => {
+    const q = (overrideQuery ?? form.location_text ?? '').trim();
+    if (q.length < 3) return;
+    setMapQuery(q);
+    setGeoStatus('searching');
+    const result = await forwardGeocodeNanded(q);
+    if (result) {
+      skipNextForwardGeoRef.current = true;
+      setForm((prev) => {
+        const next = {
+          ...prev,
+          latitude: result.lat,
+          longitude: result.lng,
+          ward: result.ward && WARD_GRIDS[result.ward] ? result.ward : prev.ward,
+          geo_grid: result.geo_grid || prev.geo_grid,
+        };
+        const savedAt = new Date().toLocaleTimeString();
+        const draftObj = { ...next, _savedAt: savedAt };
+        persistDraftBoth(draftObj);
+        setSavedDraftObj(draftObj);
+        setDraftSavedAt(savedAt);
+        setHasSavedDraft(true);
+        return next;
+      });
+      setMapZoom(17);
+      setDetectedAddress(result.label);
+      setMapQuery(result.label);
+      setGeoStatus('found');
+    } else {
+      setGeoStatus('not_found');
+    }
+  };
+
+  // 450ms debounced forward geocoding while typing Location / Street
+  useEffect(() => {
+    const q = (form.location_text || '').trim();
+    if (q.length < 4) return;
+    if (skipNextForwardGeoRef.current) {
+      skipNextForwardGeoRef.current = false;
+      return;
+    }
+    const timer = setTimeout(() => {
+      handleLocateStreet(q);
+    }, 450);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form.location_text]);
+
+  const handleMapPick = async (lat, lng, shouldReverseGeocode = false) => {
+    setForm((prev) => {
+      const next = { ...prev, latitude: lat, longitude: lng };
+      const savedAt = new Date().toLocaleTimeString();
+      const draftObj = { ...next, _savedAt: savedAt };
+      persistDraftBoth(draftObj);
+      setSavedDraftObj(draftObj);
+      setDraftSavedAt(savedAt);
+      setHasSavedDraft(true);
+      return next;
+    });
+    setMapZoom(17);
+    if (shouldReverseGeocode) {
+      setGeoStatus('searching');
+      const rev = await reverseGeocodeNanded(lat, lng);
+      if (rev) {
+        skipNextForwardGeoRef.current = true;
+        setDetectedAddress(rev.label);
+        setGeoStatus('found');
+        setForm((prev) => ({
+          ...prev,
+          location_text: rev.label,
+          ward: rev.ward && WARD_GRIDS[rev.ward] ? rev.ward : prev.ward,
+          geo_grid: rev.geo_grid || prev.geo_grid,
+        }));
+      }
+    }
   };
 
   const handleDetectGps = () => {
@@ -262,29 +622,132 @@ export default function CitizenPortal({
   };
 
   const handleResumeDraft = async () => {
-    const saved = await get(DRAFT_KEY);
+    let saved = readDraftFromStorage();
+    if (!saved) saved = await get(DRAFT_KEY);
     if (saved) {
-      const { _savedAt, ...rest } = saved;
+      const { _savedAt, detectedClusterId, ...rest } = saved;
       setForm({ ...INITIAL_FORM, ...rest });
+      setSavedDraftObj(saved);
+      // Immediately scan resumed draft for active cluster
+      const match = findMatchingCluster({ ...rest, grievances });
+      setMatchedCluster(match);
+      if (match?.primary?.id) {
+        setDismissedClusterIds((prev) => prev.filter((id) => id !== match.primary.id));
+      }
       notify('success', `${t.draftSavedAt} ${_savedAt || ''}`);
+    } else {
+      notify('warning', 'No saved draft found yet.');
     }
   };
 
   const handleClearDraft = async () => {
-    await del(DRAFT_KEY);
+    clearDraftBoth();
     setForm(INITIAL_FORM);
     setHasSavedDraft(false);
     setDraftSavedAt(null);
+    setSavedDraftObj(null);
+    setSavedDraftCluster(null);
+    setSampleAutoFilled(false);
+  };
+
+  const handleLinkToActiveCluster = async (clusterMatch, sourceData, source = 'form', queueKeyToRemove = null) => {
+    const primaryId = clusterMatch?.primary?.id;
+    if (!primaryId) return;
+    const idempotencyKey =
+      sourceData?.idempotency_key ||
+      (typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `link-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+
+    if (!effectiveOnline) {
+      notify(
+        'warning',
+        `Offline: Cluster target ${primaryId} saved on device. Connect to sync your corroborating report.`
+      );
+      return;
+    }
+
+    setLinkingCluster(true);
+    try {
+      await api.linkToCluster(primaryId, {
+        idempotency_key: idempotencyKey,
+        title: sourceData?.title || '',
+        description: sourceData?.description || '',
+        category: sourceData?.category || clusterMatch.primary.category,
+        ward: sourceData?.ward || clusterMatch.primary.ward,
+        geo_grid: sourceData?.geo_grid || clusterMatch.primary.geo_grid,
+        location_text: sourceData?.location_text || clusterMatch.primary.location_text,
+        latitude: sourceData?.latitude ?? clusterMatch.primary.latitude,
+        longitude: sourceData?.longitude ?? clusterMatch.primary.longitude,
+        before_photo_url: sourceData?.before_photo_url || '',
+        before_photo_base64: sourceData?.before_photo_base64 || '',
+        before_photo_filename: sourceData?.before_photo_filename || '',
+        citizen_name: citizenProfile.name || 'Verified Citizen',
+        citizen_phone: citizenProfile.mobile || '9823456710',
+        citizen_aadhaar: citizenProfile.aadhaar || '0000-0000-0000',
+        citizen_address:
+          [citizenProfile.address, citizenProfile.district, citizenProfile.state]
+            .filter(Boolean)
+            .join(', ') || 'Nanded',
+        source,
+      });
+
+      if (queueKeyToRemove) {
+        const nextQueue = offlineQueue.filter((q) => q.idempotency_key !== queueKeyToRemove);
+        await set(QUEUE_KEY, nextQueue);
+        setOfflineQueue(nextQueue);
+      }
+
+      clearDraftBoth();
+      setForm(INITIAL_FORM);
+      setHasSavedDraft(false);
+      setDraftSavedAt(null);
+      setSavedDraftObj(null);
+      setSavedDraftCluster(null);
+      setSampleAutoFilled(false);
+      setDismissedClusterIds([]);
+
+      notify(
+        'success',
+        `Linked to Active Cluster ${primaryId}! You will receive live SLA updates without creating municipal backlog.`
+      );
+      await onRefresh();
+    } catch (err) {
+      notify('error', err.message);
+    } finally {
+      setLinkingCluster(false);
+    }
   };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    const hasPhoto = Boolean(form.before_photo_base64 || form.before_photo_url);
+    if (!hasPhoto) {
+      const msg =
+        "Registration Blocked: Baseline 'Before' photo evidence of the affected area is mandatory so the Field Officer can verify and compare repair work upon completion.";
+      setPhotoError(msg);
+      notify('error', msg);
+      return;
+    }
+    setPhotoError(null);
+
     const idempotencyKey =
       typeof crypto !== 'undefined' && crypto.randomUUID
         ? crypto.randomUUID()
         : `idem-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
-    const payload = { ...form, idempotency_key: idempotencyKey };
+    const payload = {
+      ...form,
+      citizen_name: citizenProfile.name || 'Verified Citizen',
+      citizen_phone: citizenProfile.mobile || '9823456710',
+      citizen_aadhaar: citizenProfile.aadhaar || '0000-0000-0000',
+      citizen_address:
+        [citizenProfile.address, citizenProfile.district, citizenProfile.state]
+          .filter(Boolean)
+          .join(', ') || 'Nanded',
+      reporter_id: myReporterId,
+      idempotency_key: idempotencyKey,
+    };
 
     if (!effectiveOnline) {
       const queuedItem = {
@@ -295,7 +758,7 @@ export default function CitizenPortal({
       const nextQueue = [...offlineQueue, queuedItem];
       await set(QUEUE_KEY, nextQueue);
       setOfflineQueue(nextQueue);
-      await del(DRAFT_KEY);
+      clearDraftBoth();
       setForm(INITIAL_FORM);
       setHasSavedDraft(false);
       notify('warning', `${t.pendingSync} (${idempotencyKey.slice(0, 8)})`);
@@ -305,13 +768,20 @@ export default function CitizenPortal({
     setSubmitting(true);
     try {
       const created = await api.createGrievance(payload);
-      await del(DRAFT_KEY);
+      clearDraftBoth();
       setForm(INITIAL_FORM);
       setHasSavedDraft(false);
-      notify(
-        created.quarantined_directives?.length > 0 ? 'warning' : 'success',
-        `${created.id} — ${trStatus(created.status, lang)}`
-      );
+      setSampleAutoFilled(false);
+      if (created.merged_into_master) {
+        setMergedBanner(created.merge_message);
+        notify('info', created.merge_message);
+      } else {
+        setMergedBanner(null);
+        notify(
+          created.quarantined_directives?.length > 0 ? 'warning' : 'success',
+          `${created.id} — ${trStatus(created.status, lang)}`
+        );
+      }
       await onRefresh();
     } catch (err) {
       notify('error', err.message);
@@ -344,6 +814,35 @@ export default function CitizenPortal({
       notify('error', err.message);
     }
   };
+
+  const handleDisputeFromReceipt = async (grievanceId, reason) => {
+    try {
+      const res = await api.disputeGrievance(grievanceId, reason);
+      notify(
+        'warning',
+        `${res.id} disputed & reopened — escalated to ${trLevel(res.escalation_level, lang)} and moved to top of Officer Workbench.`
+      );
+      await onRefresh();
+    } catch (err) {
+      notify('error', err.message);
+    }
+  };
+
+  const handleConfirmSatisfied = async (grievanceId, rating, note) => {
+    try {
+      await api.confirmSatisfied(grievanceId, rating, note);
+      notify('success', `RCPT-${grievanceId} locked as CITIZEN CONFIRMED (${rating}/5 stars).`);
+      await onRefresh();
+    } catch (err) {
+      notify('error', err.message);
+    }
+  };
+
+  const closedReceipts = useMemo(
+    () =>
+      myGrievances.filter((g) => g.status === 'Closed' && !g.parent_incident_id),
+    [myGrievances]
+  );
 
   const scrollToForm = () => {
     formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -384,15 +883,15 @@ export default function CitizenPortal({
 
             <div className="relative z-10 space-y-1">
               <div className="inline-flex items-center gap-1.5 text-[10px] font-mono tracking-wider uppercase text-amber-200 border border-amber-300/40 bg-[#071E42]/60 px-2 py-0.5 rounded-[2px]">
-                <span>MH-26 · NANDED</span>
+                <span>{tr(lang, 'telemetry.badge')}</span>
                 <span>·</span>
-                <span>POLICY {systemState?.active_policy_version || 'V1'}</span>
+                <span>{tr(lang, 'activePolicy')} {systemState?.active_policy_version || 'V1'}</span>
               </div>
               <h2 className="text-[15px] font-bold leading-snug tracking-tight pt-1">
-                District Collectorate & NWCMC Civic Command — Nanded
+                {tr(lang, 'telemetry.heading')}
               </h2>
               <p className="text-xs text-slate-200">
-                जिल्हाधिकारी कार्यालय व नांदेड वाघाळा शहर महानगरपालिका
+                {tr(lang, 'telemetry.sub')}
               </p>
             </div>
           </div>
@@ -402,63 +901,65 @@ export default function CitizenPortal({
             <div className="grid grid-cols-2 gap-2.5">
               <div className="bg-white border border-slate-300 rounded-sm p-3">
                 <div className="text-[10px] uppercase tracking-wider font-semibold text-[#4A5568]">
-                  Active Ward Tickets
+                  {tr(lang, 'telemetry.activeTickets')}
                 </div>
                 <div className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-[#0B2C5F]">
                   {grievances.filter((g) => g.status !== 'Closed' && g.status !== 'Duplicate').length}
                 </div>
                 <div className="text-[10px] font-mono text-[#1E6B3A] mt-0.5">
-                  {grievances.filter((g) => g.status === 'Duplicate').length} LINKED DUPES
+                  {grievances.filter((g) => g.status === 'Duplicate').length} {tr(lang, 'telemetry.linkedDupes')}
                 </div>
               </div>
 
               <div className="bg-white border border-slate-300 rounded-sm p-3">
                 <div className="text-[10px] uppercase tracking-wider font-semibold text-[#4A5568]">
-                  Median SLA Window
+                  {tr(lang, 'telemetry.medianSla')}
                 </div>
                 <div className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-[#0B2C5F]">
-                  3.8 Days
+                  {tr(lang, 'telemetry.daysUnit')}
                 </div>
                 <div className="text-[10px] font-mono text-[#4A5568] mt-0.5">
-                  POLICY {systemState?.active_policy_version || 'V1'} ACTIVE
+                  {tr(lang, 'activePolicy')} {systemState?.active_policy_version || 'V1'} · {tr(lang, 'telemetry.policyActive')}
                 </div>
               </div>
 
               <div className="bg-white border border-slate-300 rounded-sm p-3">
                 <div className="text-[10px] uppercase tracking-wider font-semibold text-[#4A5568]">
-                  Escalation Freeze / Loops
+                  {tr(lang, 'telemetry.escalations')}
                 </div>
                 <div className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-[#D96B27]">
                   {
                     grievances.filter(
                       (g) =>
                         g.status.includes('Critical') ||
+                        g.status.includes('Disputed') ||
+                        g.reopened_count > 0 ||
                         g.escalation_level !== 'Duty Officer' ||
                         g.tasks?.some((tk) => tk.loop_detected || tk.status === 'Blocked')
                     ).length
                   }
                 </div>
                 <div className="text-[10px] font-mono text-[#D96B27] mt-0.5">
-                  EXT 03 / 07 MONITORED
+                  {tr(lang, 'telemetry.monitored')}
                 </div>
               </div>
 
               <div className="bg-white border border-slate-300 rounded-sm p-3">
                 <div className="text-[10px] uppercase tracking-wider font-semibold text-[#4A5568]">
-                  Field Photo Audit Rate
+                  {tr(lang, 'telemetry.photoAudit')}
                 </div>
                 <div className="mt-1.5 text-xl font-bold font-mono tabular-nums text-[#1E6B3A]">
                   100%
                 </div>
                 <div className="text-[10px] font-mono text-[#1E6B3A] mt-0.5">
-                  HUMAN-GATED
+                  {tr(lang, 'telemetry.humanGated')}
                 </div>
               </div>
             </div>
 
             <div className="pt-3 flex items-center justify-between text-[10px] font-mono text-[#4A5568] border-t border-slate-200 mt-3">
-              <span>HELPLINE: 1800-233-4567</span>
-              <span>NWCMC · 24×7 LEDGER</span>
+              <span>{tr(lang, 'telemetry.helpline')}</span>
+              <span>{tr(lang, 'telemetry.ledger')}</span>
             </div>
           </div>
 
@@ -534,12 +1035,35 @@ export default function CitizenPortal({
                             {trStatus(g.status, lang)}
                           </span>
                           <span className="text-[11px] text-[#4A5568] font-mono tabular-nums">
-                            {g.sla_days}{t.daysShort} SLA
+                            {g.sla_days}{t.daysShort} {t.sla}
                           </span>
+                          {(g.report_count > 1 || g.cluster_size > 1) && (
+                            <span className="gov-stamp bg-blue-50 border-blue-400 text-[#0B2C5F]">
+                              Combined Reports: {Math.max(g.report_count || 1, g.cluster_size || 1)}
+                            </span>
+                          )}
+                          {(g.cluster_size > 1 || g.is_cluster_lead === false) && (
+                            <span className="gov-stamp bg-slate-100 border-slate-300 text-[#0B2C5F]">
+                              AI Grouped • 48h Ward Cluster
+                            </span>
+                          )}
                         </div>
                         <div className="font-semibold text-xs text-[#1A202C] mt-1 truncate">
-                          {g.title}
+                          {trGrievanceTitle(g, lang)}
                         </div>
+                        {g.before_photo_url && (
+                          <div className="mt-1 inline-flex items-center gap-1.5 text-[10px] font-mono text-[#1E6B3A]">
+                            <img
+                              src={`${API_BASE}${g.before_photo_url}`}
+                              alt="Before"
+                              className="w-7 h-5 object-cover rounded-[2px] border border-slate-300"
+                            />
+                            <span className="inline-flex items-center gap-0.5 font-semibold">
+                              <Camera className="w-3 h-3" />
+                              {tr(lang, 'photo.photoAttachedBadge')}
+                            </span>
+                          </div>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -663,6 +1187,32 @@ export default function CitizenPortal({
         </div>
       </div>
 
+      {/* Civic Proof Receipts Strip (Closed / Verified Tickets with Dispute & Confirm) */}
+      {closedReceipts.length > 0 && (
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-[#0B2C5F] uppercase tracking-wide flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-[#1E6B3A]" />
+              <span>{ui(lang, 'civicProofReceipts')} ({closedReceipts.length})</span>
+            </h2>
+            <span className="text-[11px] font-mono text-[#4A5568]">
+              Click any Before / After photo to zoom · Dispute escalates immediately
+            </span>
+          </div>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {closedReceipts.slice(0, 4).map((rc) => (
+              <CivicProofReceiptCard
+                key={rc.id}
+                grievance={rc}
+                lang={lang}
+                onDispute={handleDisputeFromReceipt}
+                onConfirmSatisfied={handleConfirmSatisfied}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Offline Queue Banner (when items queued offline) */}
       {offlineQueue.length > 0 && (
         <div className="gov-card p-3.5 border-l-4 border-l-[#D96B27]">
@@ -672,15 +1222,20 @@ export default function CitizenPortal({
               {t.pendingSync} ({offlineQueue.length})
             </span>
           </div>
-          <ul className="space-y-1 text-xs">
+          <ul className="space-y-1.5 text-xs">
             {offlineQueue.map((item) => (
               <li
                 key={item.idempotency_key}
-                className="bg-amber-50 border border-amber-200 rounded px-2 py-1 flex justify-between gap-2"
+                className="bg-amber-50 border border-amber-200 rounded px-2.5 py-2 flex flex-wrap items-center justify-between gap-2"
               >
-                <span className="font-medium truncate">{item.title}</span>
-                <span className="text-[#4A5568] font-mono shrink-0">
-                  {item.idempotency_key.slice(0, 8)}
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium truncate">{item.title}</div>
+                  <div className="text-[11px] text-[#4A5568] font-mono">
+                    Key: {item.idempotency_key.slice(0, 8)} · {item.ward} · {item.category}
+                  </div>
+                </div>
+                <span className="text-[11px] font-mono text-amber-900">
+                  Queued for auto-sync
                 </span>
               </li>
             ))}
@@ -721,6 +1276,63 @@ export default function CitizenPortal({
           </div>
         </div>
 
+        {/* Permanently Visible Offline Draft Resume Bar */}
+        <div className="mb-3 px-3 py-2 rounded-sm bg-amber-50/80 border border-amber-300 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="font-medium text-amber-950">
+            {draftSavedAt
+              ? `${t.draftSavedAt} ${draftSavedAt} (saved offline on device)`
+              : 'Offline Draft Auto-Save Active — keystrokes saved automatically'}
+            {!(form.before_photo_base64 || form.before_photo_url) && (hasSavedDraft || form.title || form.description) && (
+              <span className="ml-2 inline-block px-1.5 py-0.5 rounded-[2px] bg-red-100 border border-red-400 text-red-900 font-mono text-[10px] font-bold">
+                INCOMPLETE DRAFT (Photo Required)
+              </span>
+            )}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleResumeDraft}
+              className="px-2.5 py-1 bg-white border border-amber-400 text-amber-950 rounded-sm font-semibold hover:bg-amber-100"
+            >
+              {t.resumeDraft}
+            </button>
+            <button
+              type="button"
+              onClick={handleClearFormAll}
+              className="text-red-700 hover:underline font-semibold"
+            >
+              {t.clear}
+            </button>
+          </div>
+        </div>
+
+        {/* Read-Only Verified Citizen Profile Banner (Zero Re-Typing!) */}
+        <div className="mb-4 px-3.5 py-2.5 rounded-sm bg-emerald-50/80 border border-emerald-300 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[#1A202C]">
+            <CheckCircle2 className="w-4 h-4 text-[#1E6B3A] shrink-0" />
+            <span className="font-bold text-[#1E6B3A]">{ui(lang, 'verifiedProfile')}:</span>
+            <span className="font-semibold">{citizenProfile.name}</span>
+            <span>·</span>
+            <span className="font-mono">{maskPhoneLocal(citizenProfile.mobile)}</span>
+            <span>·</span>
+            <span className="font-mono">{maskAadhaarLocal(citizenProfile.aadhaar)}</span>
+            <span>·</span>
+            <span>{citizenProfile.district || 'Nanded'}</span>
+            <span className="gov-stamp bg-white border-emerald-400 text-[#1E6B3A]">
+              {ui(lang, 'piiAutoMasked')}
+            </span>
+          </div>
+          {onEditProfile && (
+            <button
+              type="button"
+              onClick={onEditProfile}
+              className="text-[#0B2C5F] font-bold underline hover:text-[#D96B27]"
+            >
+              [{ui(lang, 'editProfile')}]
+            </button>
+          )}
+        </div>
+
         {/* Multilingual Voice Assistant Bar ("Bolkar Shikayat") */}
         <div className="mb-4 p-3 rounded border border-blue-200 bg-[#F4F6F9] flex flex-wrap items-center gap-2.5">
           <button
@@ -756,6 +1368,18 @@ export default function CitizenPortal({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-3 text-sm">
+          {mergedBanner && (
+            <div className="p-3 rounded-sm bg-blue-50 border-2 border-[#0B2C5F] text-[#0B2C5F] text-xs font-semibold flex items-start justify-between gap-2">
+              <span>{mergedBanner}</span>
+              <button
+                type="button"
+                onClick={() => setMergedBanner(null)}
+                className="underline text-[11px] shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
             <div className="md:col-span-6">
               <label className="block font-semibold text-xs text-[#4A5568] mb-1">
@@ -835,13 +1459,38 @@ export default function CitizenPortal({
               <label className="block font-semibold text-xs text-[#4A5568] mb-1">
                 {t.locationLabel}
               </label>
-              <input
-                required
-                value={form.location_text}
-                onChange={(e) => updateField('location_text', e.target.value)}
-                placeholder={t.locationPlaceholder}
-                className="w-full border border-gov-border rounded px-3 py-1.5 bg-white"
-              />
+              <div className="flex items-center gap-1.5">
+                <input
+                  required
+                  value={form.location_text}
+                  onChange={(e) => updateField('location_text', e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleLocateStreet();
+                    }
+                  }}
+                  placeholder="e.g., Taroda Naka Junction, Vazirabad Bus Stop..."
+                  className="flex-1 border border-gov-border rounded-sm px-3 py-1.5 bg-white focus:outline-none focus:border-[#0B2C5F]"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleLocateStreet()}
+                  className="px-2.5 py-1.5 rounded-sm bg-[#0B2C5F] text-white text-xs font-semibold hover:bg-[#071E42] shrink-0"
+                >
+                  {geoStatus === 'searching' ? ui(lang, 'locating') : ui(lang, 'locateOnMap')}
+                </button>
+              </div>
+              {geoStatus === 'found' && detectedAddress && (
+                <div className="text-[11px] text-[#1E6B3A] mt-0.5 truncate">
+                  Pinned: {detectedAddress}
+                </div>
+              )}
+              {geoStatus === 'not_found' && (
+                <div className="text-[11px] text-amber-800 mt-0.5">
+                  No exact match found — click or drag the pin directly on the map.
+                </div>
+              )}
             </div>
 
             <div>
@@ -858,62 +1507,103 @@ export default function CitizenPortal({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3">
-            <div>
-              <label className="block font-semibold text-xs text-[#4A5568] mb-1">
-                {t.nameLabel}
+          {/* Attach Problem Photo (Before Evidence — STRICTLY MANDATORY) */}
+          <div
+            className={`rounded-sm p-3 space-y-2 transition-colors ${
+              photoError
+                ? 'border-2 border-red-600 bg-red-50/70'
+                : 'border border-slate-300 bg-[#F8FAFC]'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="text-xs font-bold text-[#0B2C5F] inline-flex items-center gap-1.5">
+                <Camera className="w-3.5 h-3.5" />
+                <span>
+                  {ui(lang, 'beforePhotoMandatory')} <span className="text-red-700">*</span>
+                </span>
               </label>
-              <input
-                required
-                value={form.citizen_name}
-                onChange={(e) => updateField('citizen_name', e.target.value)}
-                className="w-full border border-gov-border rounded px-2.5 py-1.5 bg-white"
-              />
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleSelectSampleBefore('pothole')}
+                  className="text-[11px] px-2 py-0.5 rounded-sm border border-[#0B2C5F] text-[#0B2C5F] bg-white hover:bg-blue-50 font-semibold"
+                >
+                  {tr(lang, 'photo.samplePothole')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectSampleBefore('pipe')}
+                  className="text-[11px] px-2 py-0.5 rounded-sm border border-[#0B2C5F] text-[#0B2C5F] bg-white hover:bg-blue-50 font-semibold"
+                >
+                  {tr(lang, 'photo.samplePipe')}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleClearFormAll}
+                  className="text-[11px] px-2 py-0.5 rounded-sm border border-red-300 text-red-700 bg-white hover:bg-red-50 font-semibold"
+                >
+                  {t.clear}
+                </button>
+              </div>
             </div>
-            <div>
-              <label className="block font-semibold text-xs text-[#4A5568] mb-1">
-                {t.phoneLabel}
-              </label>
+
+            {photoError && (
+              <div className="p-2 rounded-sm bg-red-100 border border-red-400 text-red-900 text-xs font-semibold flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-red-700" />
+                <span>{photoError}</span>
+              </div>
+            )}
+
+            {sampleAutoFilled && (
+              <div className="text-[11px] px-2.5 py-1 rounded-sm bg-emerald-50 border border-emerald-300 text-[#1E6B3A] font-medium">
+                {lang === 'mr'
+                  ? 'नमुना फोटोवरून तक्रारीचा तपशील स्वयं-भरला आहे (बदलण्यायोग्य).'
+                  : lang === 'hi'
+                  ? 'नमूना फ़ोटो से शिकायत का विवरण स्वतः भर दिया गया है (संपादन योग्य)।'
+                  : 'Demo case details auto-filled from sample photo (editable).'}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-3">
               <input
-                required
-                value={form.citizen_phone}
-                onChange={(e) => updateField('citizen_phone', e.target.value)}
-                placeholder={t.phonePlaceholder}
-                className="w-full border border-gov-border rounded px-2.5 py-1.5 bg-white"
+                type="file"
+                accept="image/*"
+                onChange={(e) => handleProblemPhotoFile(e.target.files?.[0])}
+                className="text-xs"
               />
-            </div>
-            <div>
-              <label className="block font-semibold text-xs text-[#4A5568] mb-1">
-                {t.aadhaarLabel}
-              </label>
-              <input
-                value={form.citizen_aadhaar}
-                onChange={(e) => updateField('citizen_aadhaar', e.target.value)}
-                placeholder={t.aadhaarPlaceholder}
-                className="w-full border border-gov-border rounded px-2.5 py-1.5 bg-white"
-              />
-            </div>
-            <div>
-              <label className="block font-semibold text-xs text-[#4A5568] mb-1">
-                {t.addressLabel}
-              </label>
-              <input
-                value={form.citizen_address}
-                onChange={(e) => updateField('citizen_address', e.target.value)}
-                placeholder={t.addressPlaceholder}
-                className="w-full border border-gov-border rounded px-2.5 py-1.5 bg-white"
-              />
+              {(form.before_photo_base64 || form.before_photo_url) && (
+                <div className="flex items-center gap-2 bg-white border border-slate-300 rounded-sm px-2 py-1">
+                  <img
+                    src={
+                      form.before_photo_base64 || `${API_BASE}${form.before_photo_url}`
+                    }
+                    alt="Problem preview"
+                    className="w-12 h-9 object-cover rounded-[2px] border border-slate-200"
+                  />
+                  <span className="text-[11px] font-mono text-[#1A202C]">
+                    {form.before_photo_meta || tr(lang, 'photo.attachedTag')}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleRemoveBeforePhoto}
+                    className="text-[11px] text-red-700 hover:underline inline-flex items-center gap-0.5 ml-1"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    {tr(lang, 'photo.remove')}
+                  </button>
+                </div>
+              )}
             </div>
           </div>
 
           <CitizenLocationMap
             lat={form.latitude}
             lng={form.longitude}
-            onChange={handleMapPick}
+            locationQuery={mapQuery || form.location_text}
+            detectedAddress={detectedAddress}
             onDetectGps={handleDetectGps}
             detectLabel={t.detectGps}
-            openMapsLabel={t.openMaps}
-            pinHint={t.pinHint}
+            openMapsLabel={ui(lang, 'openFullGoogleMaps')}
           />
 
           <div className="flex justify-end pt-1">
