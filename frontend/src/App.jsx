@@ -5,6 +5,7 @@ import { api } from './api';
 import { TEXT } from './i18n';
 import Header from './components/Header';
 import LoginScreen from './components/LoginScreen';
+import RegistrationForm from './components/RegistrationForm';
 import CitizenPortal from './components/CitizenPortal';
 import OfficerWorkbench from './components/OfficerWorkbench';
 import AdminPolicyConsole from './components/AdminPolicyConsole';
@@ -13,6 +14,7 @@ import SahayakDrawer from './components/SahayakDrawer';
 
 const QUEUE_KEY = 'nivaaran_offline_queue';
 const SESSION_KEY = 'nivaaran_user_session';
+const UNIFIED_STORE_KEY = 'nivaaran_unified_store_v1';
 
 export default function App() {
   const [userSession, setUserSession] = useState(() => {
@@ -25,8 +27,29 @@ export default function App() {
       return null;
     }
   });
-  const [lang, setLang] = useState('en');
-  const [activeTab, setActiveTab] = useState('citizen');
+  const [lang, setLang] = useState(() => {
+    try {
+      const saved = localStorage.getItem('nivaaran_lang_v1') || localStorage.getItem('nivaaran_lang');
+      return saved === 'mr' || saved === 'hi' || saved === 'en' ? saved : 'en';
+    } catch {
+      return 'en';
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('nivaaran_lang_v1', lang);
+      localStorage.setItem('nivaaran_lang', lang);
+    } catch {
+      // ignore storage errors
+    }
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = lang;
+    }
+  }, [lang]);
+  const [adminSubTab, setAdminSubTab] = useState('admin');
+  const [loginRolePreset, setLoginRolePreset] = useState('citizen');
+  const [editingProfile, setEditingProfile] = useState(false);
   const [isOnline, setIsOnline] = useState(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -65,6 +88,19 @@ export default function App() {
       setHotspots(hs);
       setAuditLogs(logs);
       setBackendError(null);
+      try {
+        localStorage.setItem(
+          UNIFIED_STORE_KEY,
+          JSON.stringify({
+            updatedAt: Date.now(),
+            count: gr.length,
+            activePolicy: st?.active_policy_version,
+            auditCount: logs.length,
+          })
+        );
+      } catch {
+        // ignore storage quota errors
+      }
     } catch (err) {
       console.error(err);
       setBackendError('Unable to reach NIVAARAN backend at http://127.0.0.1:8000. Start uvicorn main:app --reload --port 8000.');
@@ -73,6 +109,17 @@ export default function App() {
 
   useEffect(() => {
     refreshAll();
+  }, [refreshAll]);
+
+  // Real-time cross-tab unified store sync (Citizen / Officer / Admin tabs update automatically)
+  useEffect(() => {
+    const onStorage = (e) => {
+      if (e.key === UNIFIED_STORE_KEY && e.newValue) {
+        refreshAll();
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
   }, [refreshAll]);
 
   useEffect(() => {
@@ -98,6 +145,10 @@ export default function App() {
       const remaining = [];
       let syncedCount = 0;
       for (const item of offlineQueue) {
+        if (!item.before_photo_base64 && !item.before_photo_url) {
+          remaining.push(item);
+          continue;
+        }
         try {
           await api.createGrievance(item);
           syncedCount += 1;
@@ -131,9 +182,7 @@ export default function App() {
       // ignore storage errors
     }
     setUserSession(session);
-    if (session.role === 'admin') setActiveTab('admin');
-    else if (session.role === 'officer') setActiveTab('officer');
-    else setActiveTab('citizen');
+    setAdminSubTab('admin');
   };
 
   const handleLogout = () => {
@@ -144,26 +193,48 @@ export default function App() {
       // ignore storage errors
     }
     setUserSession(null);
+    setEditingProfile(false);
+  };
+
+  const handleSwitchRole = (targetRole) => {
+    setLoginRolePreset(targetRole);
+    try {
+      sessionStorage.removeItem(SESSION_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    setUserSession(null);
+    setEditingProfile(false);
   };
 
   const t = TEXT[lang];
 
   if (!userSession) {
-    return <LoginScreen lang={lang} setLang={setLang} onLogin={handleLogin} />;
+    return (
+      <LoginScreen
+        lang={lang}
+        setLang={setLang}
+        initialRole={loginRolePreset}
+        onLogin={handleLogin}
+      />
+    );
   }
+
+  const role = userSession.role || 'citizen';
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F4F6F9] text-[#1A202C] text-base">
       <Header
         lang={lang}
         setLang={setLang}
-        activeTab={activeTab}
-        setActiveTab={setActiveTab}
+        adminSubTab={adminSubTab}
+        setAdminSubTab={setAdminSubTab}
         isOnline={isOnline}
         pendingSyncCount={offlineQueue.length}
         systemState={systemState}
         userSession={userSession}
         onLogout={handleLogout}
+        onSwitchRole={handleSwitchRole}
       />
 
       {backendError && (
@@ -208,10 +279,25 @@ export default function App() {
       )}
 
       <main className="max-w-7xl mx-auto w-full px-4 py-6 flex-1">
-        {activeTab === 'citizen' && (
+        {/* Strict Role-Based View Isolation */}
+        {role === 'citizen' && editingProfile && (
+          <RegistrationForm
+            initialProfile={userSession?.profile}
+            isEditMode
+            onComplete={(updatedSession) => {
+              handleLogin(updatedSession);
+              setEditingProfile(false);
+              notify('success', 'Citizen profile updated and saved locally.');
+            }}
+            onCancel={() => setEditingProfile(false)}
+          />
+        )}
+
+        {role === 'citizen' && !editingProfile && (
           <CitizenPortal
             lang={lang}
             userSession={userSession}
+            onEditProfile={() => setEditingProfile(true)}
             grievances={grievances}
             systemState={systemState}
             effectiveOnline={effectiveOnline}
@@ -221,15 +307,19 @@ export default function App() {
             notify={notify}
           />
         )}
-        {activeTab === 'officer' && (
+
+        {role === 'officer' && (
           <OfficerWorkbench
             lang={lang}
             grievances={grievances}
+            auditLogs={auditLogs}
+            systemState={systemState}
             onRefresh={refreshAll}
             notify={notify}
           />
         )}
-        {activeTab === 'admin' && (
+
+        {role === 'admin' && adminSubTab === 'admin' && (
           <AdminPolicyConsole
             lang={lang}
             policies={policies}
@@ -240,7 +330,8 @@ export default function App() {
             notify={notify}
           />
         )}
-        {activeTab === 'audit' && (
+
+        {role === 'admin' && adminSubTab === 'audit' && (
           <AuditExportView
             lang={lang}
             auditLogs={auditLogs}
@@ -259,15 +350,19 @@ export default function App() {
         </div>
       </footer>
 
-      <SahayakDrawer
-        lang={lang}
-        userSession={userSession}
-        effectiveOnline={effectiveOnline}
-        offlineQueue={offlineQueue}
-        setOfflineQueue={setOfflineQueue}
-        onRefresh={refreshAll}
-        notify={notify}
-      />
+      {role === 'citizen' && (
+        <SahayakDrawer
+          lang={lang}
+          userSession={userSession}
+          grievances={grievances}
+          systemState={systemState}
+          effectiveOnline={effectiveOnline}
+          offlineQueue={offlineQueue}
+          setOfflineQueue={setOfflineQueue}
+          onRefresh={refreshAll}
+          notify={notify}
+        />
+      )}
     </div>
   );
 }

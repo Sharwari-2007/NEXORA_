@@ -1,8 +1,23 @@
 export const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000';
 
+function getStoredToken() {
+  try {
+    const raw = sessionStorage.getItem('nivaaran_user_session');
+    return raw ? JSON.parse(raw)?.token || '' : '';
+  } catch {
+    return '';
+  }
+}
+
 async function request(path, options = {}) {
+  const token = getStoredToken();
+  const authHeader = token ? { Authorization: `Bearer ${token}` } : {};
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeader,
+      ...(options.headers || {}),
+    },
     ...options,
   });
   const text = await res.text();
@@ -48,6 +63,11 @@ export const api = {
   getGrievances: (authorized = false) => request(`/api/grievances?authorized=${authorized}`),
   createGrievance: (payload) =>
     request('/api/grievances', { method: 'POST', body: JSON.stringify(payload) }),
+  linkToCluster: (caseId, payload) =>
+    request(`/api/grievances/${caseId}/link-cluster`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   patchExtraFields: (id, extraFields) =>
     request(`/api/grievances/${id}/extra-fields`, {
       method: 'PATCH',
@@ -58,8 +78,22 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ reason }),
     }),
+  confirmSatisfied: (id, rating = 5, note = '') =>
+    request(`/api/grievances/${id}/confirm-satisfied`, {
+      method: 'POST',
+      body: JSON.stringify({ rating, note }),
+    }),
   sendReminder: (id) => request(`/api/grievances/${id}/reminder`, { method: 'POST' }),
-  closeGrievance: (id) => request(`/api/grievances/${id}/close`, { method: 'POST' }),
+  closeGrievance: (id, payload = {}) =>
+    request(`/api/grievances/${id}/close`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  logReuseBlocked: (payload) =>
+    request('/api/evidence/log-reuse-blocked', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   submitEvidence: (id, payload) =>
     request(`/api/grievances/${id}/evidence`, {
       method: 'POST',
@@ -88,7 +122,9 @@ export const api = {
     request(`/api/analytics/work-orders/${woId}/approve`, { method: 'POST' }),
   getAuditLogs: () => request('/api/audit-logs'),
   resetDemo: () => request('/api/demo/reset', { method: 'POST' }),
-  excelExportUrl: (authorized = false) =>
-    `${API_BASE}/api/export/excel?authorized=${authorized}`,
+  excelExportUrl: (authorized = false) => {
+    const tok = encodeURIComponent(getStoredToken());
+    return `${API_BASE}/api/export/excel?authorized=${authorized}&token=${tok}`;
+  },
   sampleImageUrl: (filename) => `${API_BASE}/api/sample-images/${filename}`,
 };

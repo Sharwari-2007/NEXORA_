@@ -9,6 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@google/genai": "^2.32.0",
     "idb-keyval": "^6.2.1",
     "leaflet": "^1.9.4",
     "lucide-react": "^0.453.0",

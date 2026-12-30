@@ -3,6 +3,7 @@ import { set } from 'idb-keyval';
 import {
   Bot,
   CheckCircle2,
+  KeyRound,
   MessageSquare,
   Send,
   ShieldAlert,
@@ -10,71 +11,35 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { trCat, trDept, trField, trWard } from '../i18n';
+import { TRANSLATIONS } from '../i18n/translations';
+import {
+  askNivaaranGemini,
+  getGeminiApiKey,
+  hasGeminiKey,
+  saveGeminiApiKey,
+} from '../utils/geminiService';
 
 const QUEUE_KEY = 'nivaaran_offline_queue';
-
-const COPY = {
-  en: {
-    fab: 'Ask NIVAARAN Sahayak | मदत',
-    title: 'NIVAARAN Sahayak',
-    subtitle: 'Grounded Civic Co-Pilot · Policy & Safety Guarded',
-    placeholder: 'Ask status, policy rules, or describe an issue...',
-    confirmBtn: 'Confirm & Submit Grievance',
-    chips: [
-      'File a complaint by chatting',
-      'Check my complaint status',
-      'Explain why a case was escalated / flagged',
-    ],
-    welcome: 'Namaste! I can check live case statuses, explain escalations, or guide you to file a grievance under the active policy.',
-    submitted: 'Filed via Sahayak',
-    queuedOffline: 'Queued offline with idempotency key',
-  },
-  mr: {
-    fab: 'निवारण सहाय्यक | मदत',
-    title: 'निवारण सहाय्यक',
-    subtitle: 'नागरी सहाय्यक · धोरण व सुरक्षा संरक्षित',
-    placeholder: 'स्थिती विचारा किंवा तक्रारीचे वर्णन करा...',
-    confirmBtn: 'पुष्टी करा व तक्रार सादर करा',
-    chips: [
-      'चॅटद्वारे तक्रार नोंदवा',
-      'माझ्या तक्रारीची स्थिती पहा',
-      'प्रकरण का फ्लॅग / वरिष्ठांकडे गेले ते सांगा',
-    ],
-    welcome: 'नमस्कार! मी थेट तक्रार स्थिती तपासू शकतो, कारणे सांगू शकतो किंवा सक्रिय धोरणानुसार तक्रार नोंदवू शकतो.',
-    submitted: 'सहाय्यकाद्वारे नोंदवले',
-    queuedOffline: 'ऑफलाइन रांगेत जतन केले',
-  },
-  hi: {
-    fab: 'निवारण सहायक | मदद',
-    title: 'निवारण सहायक',
-    subtitle: 'नागरिक सह-पायलट · नीति व सुरक्षा संरक्षित',
-    placeholder: 'स्थिति पूछें या समस्या का वर्णन करें...',
-    confirmBtn: 'पुष्टि करें व शिकायत जमा करें',
-    chips: [
-      'चैट से शिकायत दर्ज करें',
-      'मेरी शिकायत की स्थिति जांचें',
-      'मामला क्यों एस्केलेट / फ्लैग हुआ',
-    ],
-    welcome: 'नमस्ते! मैं लाइव स्थिति जांच सकता हूँ, एस्केलेशन समझा सकता हूँ, या सक्रिय नीति के तहत शिकायत दर्ज करा सकता हूँ।',
-    submitted: 'सहायक द्वारा दर्ज',
-    queuedOffline: 'ऑफलाइन कतार में सहेजा गया',
-  },
-};
 
 export default function SahayakDrawer({
   lang,
   userSession,
+  grievances = [],
+  systemState = null,
   effectiveOnline,
   offlineQueue,
   setOfflineQueue,
   onRefresh,
   notify,
 }) {
-  const c = COPY[lang] || COPY.en;
+  const c = (TRANSLATIONS[lang] || TRANSLATIONS.en).sahayak;
   const [open, setOpen] = useState(false);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [pendingDraft, setPendingDraft] = useState(null);
+  const [showKeyBox, setShowKeyBox] = useState(false);
+  const [keyInput, setKeyInput] = useState(() => getGeminiApiKey());
+  const [geminiConnected, setGeminiConnected] = useState(() => hasGeminiKey());
   const [messages, setMessages] = useState([
     { id: 'welcome', role: 'bot', text: c.welcome, blocked: false, draft: null },
   ]);
@@ -99,35 +64,46 @@ export default function SahayakDrawer({
     setMessages((prev) => [...prev, { id: `u-${Date.now()}`, role: 'user', text: msg }]);
     setBusy(true);
     try {
-      const res = await api.chatSahayak({
+      const gRes = await askNivaaranGemini({
         message: msg,
         lang,
-        user_identifier: userSession?.channel === 'sms' ? userSession.identifier : undefined,
-        pending_draft: pendingDraft,
+        grievances,
+        systemState,
       });
-      if (res.draft_grievance) {
-        setPendingDraft(res.draft_grievance);
-      } else {
-        setPendingDraft(null);
+      if (gRes.blocked) {
+        // Also record blocked injection in backend audit log silently
+        api
+          .chatSahayak({
+            message: msg,
+            lang,
+            user_identifier: userSession?.channel === 'sms' ? userSession.identifier : undefined,
+          })
+          .catch(() => {});
       }
       setMessages((prev) => [
         ...prev,
         {
           id: `b-${Date.now()}`,
           role: 'bot',
-          text: res.reply,
-          blocked: Boolean(res.blocked),
-          draft: res.draft_grievance && res.draft_grievance.missing_fields?.length === 0 ? res.draft_grievance : null,
+          text: gRes.text,
+          blocked: Boolean(gRes.blocked),
+          mode: gRes.mode,
+          draft: null,
         },
-      ]);
-    } catch (err) {
-      setMessages((prev) => [
-        ...prev,
-        { id: `e-${Date.now()}`, role: 'bot', text: err.message, blocked: true },
       ]);
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleSaveApiKey = () => {
+    saveGeminiApiKey(keyInput);
+    setGeminiConnected(hasGeminiKey());
+    setShowKeyBox(false);
+    notify(
+      hasGeminiKey() ? 'success' : 'info',
+      hasGeminiKey() ? 'Gemini Live API key saved!' : 'Switched to Local Knowledge Mode.'
+    );
   };
 
   const handleConfirmSubmit = async (draft) => {
@@ -213,19 +189,64 @@ export default function SahayakDrawer({
             <div className="flex items-center gap-2">
               <Bot className="w-5 h-5 text-amber-300 shrink-0" />
               <div>
-                <div className="text-sm font-bold leading-tight">{c.title}</div>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-sm font-bold leading-tight">{c.title}</span>
+                  <span
+                    className={`text-[9px] font-mono px-1.5 py-0.5 rounded-full font-bold ${
+                      geminiConnected
+                        ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/50'
+                        : 'bg-amber-500/20 text-amber-200 border border-amber-400/40'
+                    }`}
+                  >
+                    {geminiConnected ? '● Gemini Live' : '● Local Mode'}
+                  </span>
+                </div>
                 <div className="text-[10px] text-slate-200">{c.subtitle}</div>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setOpen(false)}
-              className="p-1 rounded hover:bg-white/15"
-              aria-label="Close drawer"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setShowKeyBox((v) => !v)}
+                className="p-1 rounded hover:bg-white/15"
+                title="Configure Gemini API Key"
+              >
+                <KeyRound className="w-4 h-4 text-amber-300" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setOpen(false)}
+                className="p-1 rounded hover:bg-white/15"
+                aria-label={c.closeDrawer}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
+
+          {showKeyBox && (
+            <div className="p-2.5 bg-slate-900 text-white text-xs space-y-1.5 border-b border-slate-700 shrink-0">
+              <div className="text-[10px] font-mono text-amber-300 font-semibold">
+                Google AI Studio API Key (stored locally in browser)
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="password"
+                  value={keyInput}
+                  onChange={(e) => setKeyInput(e.target.value)}
+                  placeholder="AIza..."
+                  className="flex-1 text-xs px-2 py-1 rounded-sm bg-slate-800 border border-slate-600 text-white font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={handleSaveApiKey}
+                  className="px-2.5 py-1 rounded-sm bg-[#1E6B3A] hover:bg-emerald-700 text-white font-semibold"
+                >
+                  Save
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Quick-Action Chips */}
           <div className="p-2.5 bg-[#F4F6F9] border-b border-gov-border flex flex-wrap gap-1.5 shrink-0">
@@ -261,10 +282,15 @@ export default function SahayakDrawer({
                   {m.blocked && (
                     <div className="flex items-center gap-1 font-bold text-red-800 mb-1">
                       <ShieldAlert className="w-3.5 h-3.5" />
-                      <span>Security Guard</span>
+                      <span>{c.securityGuard}</span>
                     </div>
                   )}
                   {m.text}
+                  {m.role === 'bot' && m.mode === 'local' && (
+                    <div className="mt-1 text-[9px] font-mono text-slate-500">
+                      Offline / Local Knowledge Mode — Click key icon to connect Gemini Live
+                    </div>
+                  )}
                 </div>
 
                 {/* Inline Confirm & Submit Card (calls idempotent POST /api/grievances) */}
@@ -319,7 +345,7 @@ export default function SahayakDrawer({
               type="submit"
               disabled={!input.trim() || busy}
               className="p-2 rounded bg-[#0B2C5F] text-white disabled:opacity-50"
-              aria-label="Send message"
+              aria-label={c.sendMessage}
             >
               <Send className="w-4 h-4" />
             </button>
