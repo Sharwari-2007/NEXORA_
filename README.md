@@ -47,3 +47,11 @@ Open `http://localhost:5173` in your browser. Realistic Nanded District cases ar
 - Build command: `npm run build`
 - Output directory: `dist`
 - Environment variable: `VITE_API_BASE_URL=https://<your-backend-url>`
+### Quick Demo Credentials Reference 
+Field Officer Login: Email officer.nanded@mah.gov.in · Password officer.nanded1234
+
+District Admin Login: Email admin.nanded@mah.gov.in · Password admin.nanded1234
+
+Gmail / Wrong Password Test: Trying test@gmail.com or any password other than <username>1234 will be blocked immediately.
+### deployed link of our prototype NIVARAAN
+nexora-two-psi-26.vercel.app
